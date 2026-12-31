@@ -8,6 +8,10 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % bases) may give slightly different results across MATLAB, Octave, SciPy.
 % Set opts.mode='refined' for centered kernels, signed projection, reliability
 % weighting, masked conditional label estimates and residual offsets (v2).
+% Set opts.mode='transfer' for a two-pass initialization and two updates (v3).
+% Set opts.nonempty=true only if samples must have at least one positive
+% label. This opt-in prior affects partially observed all-negative rows.
+% Transfer ablations accept opts.propagate=false or opts.sharpen=false.
 % For the original constraints see nail_fit with opts.mode = 'paper'.
 if nargin < 5, opts = struct(); end
 o = options(opts);
@@ -347,12 +351,16 @@ function o = options(opts)
 o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
-o.refined = isfield(opts,'mode') && strcmpi(opts.mode,'refined');
-if isfield(opts,'mode') && ~o.refined && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced or refined with nail_enhanced.');
+if ~isfield(opts,'mode'), opts.mode='enhanced'; end
+transfer = strcmpi(opts.mode,'transfer');
+if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
+    error('NAIL:Options','Use enhanced, refined or transfer with nail_enhanced.');
 end
 o.residual = 1;
-if o.refined
+if transfer
+    o.mu=100; o.maxIter=2; o.ridge=4; o.nonempty=false;
+    o.propagate=true; o.sharpen=true;
+elseif strcmpi(opts.mode,'refined')
     o.mu=100; o.maxIter=6; o.ridge=8;
 end
 fields = fieldnames(o);
@@ -360,6 +368,8 @@ for j = 1:numel(fields)
     name = fields{j};
     if isfield(opts,name), o.(name) = opts.(name); end
 end
+o.mode = lower(char(opts.mode));
+o.refined = transfer || strcmp(o.mode,'refined');
 for name = {'lambda','mu','tol'}
     validateattributes(o.(name{1}),{'numeric'},{'scalar','real','finite','nonnegative'});
 end

@@ -4,7 +4,10 @@ function [result, detail] = run_alg(method,kernel,dataset,isFixed,lambda,mu,subR
 %   addpath('matlab')
 %   [r,d] = run_alg('nail','linear','emotions',false,1,1,.8,1,.5,.5,2,12);
 % The first ten inputs match the released code. Trailing defaults:
-%   repeats=10, maxIter=12, mode='enhanced' (or 'refined' / 'bias' / 'paper'),
+%   repeats=10, maxIter=12, mode='enhanced' (or 'refined', 'bias', 'paper',
+%   'transfer'). In transfer mode, maxIter=[] selects 2 updates and mu=[]
+%   selects 100. The Pascal07 transfer benchmark assumes at least one
+%   positive label per image and sets opts.nonempty=true.
 %   pcaWidth=50 for images (0 disables in bias/paper modes), firstSeed=1.
 % The legacy isFixed flag no longer controls step sizes. See nail_fit.
 %
@@ -15,8 +18,12 @@ function [result, detail] = run_alg(method,kernel,dataset,isFixed,lambda,mu,subR
 % detail.hidden and detail.holdout each have one row per repeat, columns
 % [HS RS AP AUC numberOfEntries mixedRows]. Nothing is written to disk.
 if nargin < 11 || isempty(repeats), repeats = 10; end
-if nargin < 12 || isempty(maxIter), maxIter = 12; end
 if nargin < 13 || isempty(mode), mode = 'enhanced'; end
+transfer = strcmpi(mode,'transfer');
+if nargin < 12 || isempty(maxIter)
+    if transfer, maxIter=2; else, maxIter=12; end
+end
+if transfer && isempty(mu), mu=100; end
 if nargin < 14 || isempty(pcaWidth), pcaWidth = 50; end
 if nargin < 15 || isempty(firstSeed), firstSeed = 1; end
 if ~any(strcmpi(method,{'nail','rimar'}))
@@ -39,7 +46,11 @@ m = numel(raw);
 c = size(labels,2);
 opts = struct('lambda',lambda,'mu',mu,'subRatio',subRatio,'sigma',sigma, ...
     'kernel',lower(char(kernel)),'maxIter',maxIter,'mode',lower(char(mode)));
-enhanced = strcmpi(mode,'enhanced') || strcmpi(mode,'refined');
+enhanced = strcmpi(mode,'enhanced') || strcmpi(mode,'refined') || transfer;
+if transfer
+    opts.nonempty=strcmpi(dataset,'pascal07');
+    detail.nonempty=opts.nonempty;
+end
 if enhanced && isImage
     if pcaWidth < 1, error('NAIL:PCA','Enhanced mode requires positive image PCA width.'); end
     opts.maxDim = pcaWidth;

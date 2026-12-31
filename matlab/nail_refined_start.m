@@ -6,6 +6,10 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % rel is a row vector of view reliabilities, normalized to sum to one.
 % opts.ridge defaults to 8, opts.maxDim to 50. Setting opts.variant to
 % 'uniform' averages observed view kernels with equal weights.
+% opts.mode='transfer' sets ridge to 4 by default, transfers soft label
+% residuals through the kernel, then conditions on remaining residuals.
+% In this mode opts.nonempty defaults to false and can be enabled for
+% datasets with a guaranteed positive label in every sample.
 if nargin<5, opts=struct(); end
 if ~isscalar(opts) || ~isstruct(opts)
     error('NAIL:Options','opts must be a scalar structure.');
@@ -30,12 +34,27 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-if ~isfield(opts,'ridge'), opts.ridge=8; end
+opts.transfer=isfield(opts,'mode') && strcmpi(opts.mode,'transfer');
+if ~isfield(opts,'ridge')
+    if opts.transfer, opts.ridge=4; else, opts.ridge=8; end
+end
+if opts.transfer
+    if ~isfield(opts,'nonempty'), opts.nonempty=false; end
+    if ~isfield(opts,'propagate'), opts.propagate=true; end
+    if ~isfield(opts,'sharpen'), opts.sharpen=true; end
+    validateattributes(opts.nonempty,{'logical'},{'scalar'});
+    validateattributes(opts.propagate,{'logical'},{'scalar'});
+    validateattributes(opts.sharpen,{'logical'},{'scalar'});
+end
 if ~isfield(opts,'maxDim'), opts.maxDim=50; end
 opts.adaptive=~(isfield(opts,'variant') && strcmp(opts.variant,'uniform'));
 validateattributes(opts.ridge,{'numeric'},{'scalar','real','finite','positive'});
 validateattributes(opts.maxDim,{'numeric'},{'scalar','positive','finite','integer'});
 [views,rows,K,rel] = prepare_views(X,Ox,y,known,prior,opts);
+if opts.transfer
+    warm = transfer_start(K,y,known,prior,opts);
+    return
+end
 f = feature_scores(K,y,known,prior,opts.ridge);
 clear K
 if c<=16
@@ -46,6 +65,54 @@ else
     correction = association(y,known,prior,f,4,0.05,0.5);
 end
 warm = min(1-1e-4,max(1e-4,prior+f+correction));
+end
+
+function warm=transfer_start(K,y,known,prior,o)
+% Transfer estimates only during initialization. The optimizer's label
+% mask never includes the soft entries.
+c=size(y,2);
+if c<=16
+    [A,d]=conditional_map(y,known,prior,0.1);
+    estimate=@(r) condition_rows(A,d,r,known);
+    scale=1.5;
+else
+    if c<=32
+        [delta,denom]=association_map(y,known,prior,6,0.25);
+    else
+        [delta,denom]=association_map(y,known,prior,4,0.05);
+    end
+    estimate=@(r) (r*delta)./denom;
+    scale=2;
+end
+seen=any(known,2);
+residual=(y-prior).*known;
+rhs=residual(seen,:);
+if o.propagate
+    soft=estimate(residual).*(1-known);
+    rhs=rhs+soft(seen,:);
+end
+G=K(seen,seen);
+G(1:size(G,1)+1:end)=diag(G)+o.ridge;
+coef=G\rhs;
+f=zeros(size(y));
+% K_LL * coef equals rhs - ridge * coef on the labeled rows.
+f(seen,:)=rhs-o.ridge*coef;
+if any(~seen), f(~seen,:)=K(~seen,seen)*coef; end
+correction=estimate((y-prior-f).*known);
+warm=min(1-1e-4,max(1e-4,prior+scale*f+correction));
+if o.nonempty
+    % Approximate conditioning on at least one missing positive, restricted
+    % to partially labeled rows without any observed positive.
+    rows=seen & ~all(known,2) & ~any(y,2);
+    if any(rows)
+        missing=~known(rows,:);
+        p=warm(rows,:);
+        mass=max(0.1,1-prod(1-p.*missing,2));
+        adjusted=min(1-1e-4,p./mass);
+        p(missing)=adjusted(missing);
+        warm(rows,:)=p;
+    end
+end
 end
 
 function [views,rows,K,rel] = prepare_views(X,Ox,y,known,prior,o)
@@ -101,6 +168,10 @@ if o.adaptive
     strength=max(align,0);
     rel=strength+0.5*mean(strength)+0.001;
     rel=rel/sum(rel);
+    if o.transfer && o.sharpen && m>=4
+        rel=rel.^4;
+        rel=rel/sum(rel);
+    end
 else
     rel=ones(1,m)/m;
 end
@@ -134,6 +205,11 @@ f=(K(:,seen)*(A\rhs)).*(nnz(seen)./max(sum(known,1),1));
 end
 
 function z=association(y,known,prior,f,shrink,reg,sub)
+[delta,denom]=association_map(y,known,prior,shrink,reg);
+z=(((y-prior-sub*f).*known)*delta)./denom;
+end
+
+function [delta,denom]=association_map(y,known,prior,shrink,reg)
 % Shrink the positive-versus-negative differences to the column priors.
 joint=y'*y;
 present=y'*known;
@@ -141,10 +217,15 @@ count=known'*known;
 delta=(joint+shrink*prior)./(present+shrink) ...
     -(present'-joint+shrink*prior)./(count-present+shrink);
 delta(1:size(y,2)+1:end)=0;
-z=(((y-prior-sub*f).*known)*delta)./(1+reg*(known*abs(delta)));
+denom=1+reg*(known*abs(delta));
 end
 
 function z=conditional(y,known,prior,f,shrink,sub)
+[A,d]=conditional_map(y,known,prior,shrink);
+z=condition_rows(A,d,(y-prior-sub*f).*known,known);
+end
+
+function [A,d]=conditional_map(y,known,prior,shrink)
 % Pairwise covariances can be indefinite under missingness. Floor the
 % eigenvalues before conditioning each row on its available labels.
 c=size(y,2);
@@ -155,8 +236,11 @@ corr=covar./d'./d;
 corr(1:c+1:end)=1;
 [V,D]=eig((corr+corr')/2);
 A=(V.*max(diag(D)',0.01))*V'+shrink*eye(c);
-residual=((y-prior-sub*f).*known)./d;
-z=zeros(size(y));
+end
+
+function z=condition_rows(A,d,residual,known)
+residual=residual./d;
+z=zeros(size(known));
 idx=find(any(known,2));
 for i=idx'
     ix=find(known(i,:));
