@@ -10,7 +10,8 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % residuals through the kernel, then conditions on remaining residuals.
 % opts.mode='evidence' adjusts the conditional correction up to 16 labels,
 % and uses observed label likelihoods and a diagonal kernel correction
-% for larger label spaces. In both modes opts.nonempty defaults to false.
+% for larger label spaces. Mode 'joint' uses the same initialization.
+% In all three modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
 if ~isscalar(opts) || ~isstruct(opts)
@@ -36,7 +37,7 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.evidence=isfield(opts,'mode') && strcmpi(opts.mode,'evidence');
+opts.evidence=isfield(opts,'mode') && any(strcmpi(opts.mode,{'evidence','joint'}));
 opts.transfer=opts.evidence || (isfield(opts,'mode') && strcmpi(opts.mode,'transfer'));
 if ~isfield(opts,'ridge')
     if opts.transfer, opts.ridge=4; else, opts.ridge=8; end

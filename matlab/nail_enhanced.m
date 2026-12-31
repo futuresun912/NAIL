@@ -12,6 +12,8 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % Set opts.mode='evidence' for v4 with the same defaults and ablation flags.
 % It adds a stronger conditional correction for small label spaces and
 % combines feature and observed label evidence for larger ones.
+% Set opts.mode='joint' for the same initialization with rescaled label
+% mapping and bias updates above 32 labels (v5).
 % Set opts.nonempty=true only if samples must have at least one positive
 % label. This opt-in prior affects partially observed all-negative rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
@@ -74,6 +76,12 @@ alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
+rescale = strcmp(o.mode,'joint') && c>32;
+if rescale
+    % Only observed labels enter this diagonal variance estimate.
+    biasScale = 1./(prior.*(1-prior));
+    biasScale = biasScale/mean(biasScale);
+end
 for it = 1:o.maxIter
     [base,~,~,gF,gU,gb] = objective(D,o,F,U,b,alpha,beta);
     % Work in the tangent space before applying simplex projection.
@@ -88,6 +96,11 @@ for it = 1:o.maxIter
     df = gF/max(0.1,scale);
     du{end} = gU{end}/max(0.25*o.lambda*n*k,1);
     db = gb/max(0.25*o.lambda*n,1);
+    if rescale
+        % Scale the proposed directions, keeping the original Armijo slope.
+        du{end} = k*du{end};
+        db = db.*biasScale;
+    end
     accepted = false;
     ut = cell(1,m+1);
     for trial = 1:28
@@ -355,9 +368,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = strcmpi(opts.mode,'transfer') || strcmpi(opts.mode,'evidence');
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer or evidence with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence or joint with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
