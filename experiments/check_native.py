@@ -1,4 +1,4 @@
-"""Compare Python and GNU Octave on identical masked rows for v2, v3 or v4."""
+"""Compare Python and GNU Octave on identical masked rows for v2 through v5."""
 
 import argparse
 import os
@@ -30,7 +30,8 @@ end
 """
 
 
-def check(name, octave, transfer=False, evidence=False):
+def check(name, octave, transfer=False, evidence=False, joint=False):
+    evidence = evidence or joint
     transfer = transfer or evidence
     image = name in ("pascal07", "corel5k")
     nonempty = transfer and name == "pascal07"
@@ -44,7 +45,11 @@ def check(name, octave, transfer=False, evidence=False):
     env = dict(os.environ)
     env["NAIL_NATIVE_DIR"] = str(Path(nail.__file__).resolve().parents[1] / "matlab")
     env["NAIL_MODE"] = (
-        "evidence" if evidence else ("transfer" if transfer else "refined")
+        "joint"
+        if joint
+        else "evidence"
+        if evidence
+        else ("transfer" if transfer else "refined")
     )
     env["NAIL_NONEMPTY"] = str(int(nonempty))
     env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
@@ -56,7 +61,7 @@ def check(name, octave, transfer=False, evidence=False):
         subprocess.run([octave, "-qf", "--eval", NATIVE], cwd=tmp, env=env, check=True)
         for kernel in ("gaussian", "linear"):
             if transfer:
-                cfg = transfer_options(kernel=kernel, seed=1)
+                cfg = transfer_options(kernel=kernel, seed=1, joint=joint)
                 model = fit_transfer(
                     trial.raw,
                     trial.weak,
@@ -97,6 +102,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--octave", default="octave-cli")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--joint", action="store_true", help="Compare v5 instead of v2")
     modes.add_argument(
         "--evidence", action="store_true", help="Compare v4 instead of v2"
     )
@@ -115,4 +121,4 @@ if __name__ == "__main__":
     )
     with threadpool_limits(limits=1):
         for name in args.data:
-            check(name, octave, args.transfer, args.evidence)
+            check(name, octave, args.transfer, args.evidence, args.joint)

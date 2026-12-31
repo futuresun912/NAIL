@@ -18,11 +18,12 @@ from nail.refine import prepare_blocks
 from nail.transfer import transfer_start
 
 
-def cases(t, seed, name, noisy, evidence=False):
+def cases(t, seed, name, noisy, evidence=False, joint=False):
+    evidence = evidence or joint
     nonempty = name == "pascal07"
     noise = 10000 + seed if noisy else None
     weak = t.weak
-    opt = transfer_options(seed=seed)
+    opt = transfer_options(seed=seed, joint=joint)
     if noisy and not evidence:
         yield (
             "v2",
@@ -39,7 +40,9 @@ def cases(t, seed, name, noisy, evidence=False):
             prep, weak, o, start, reliability=rel, residual=1.0, canonical=True
         ).scores()
 
-    if noisy and evidence:
+    if noisy and joint:
+        yield "v4", fit(replace(opt, joint=False))
+    elif noisy and evidence:
         yield "v3", fit(opt, transfer_start(prep, weak, opt.ridge, nonempty=nonempty))
     for variant in ("full", "squared", "no_hsic", "bce"):
         yield variant, fit(replace(opt, variant=variant))
@@ -97,10 +100,13 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--data", nargs="+", choices=list(SIZES), default=list(SIZES))
     cli.add_argument("--out", type=Path)
-    cli.add_argument("--evidence", action="store_true", help="Run v4 ablations")
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument("--evidence", action="store_true", help="Run v4 ablations")
+    modes.add_argument("--joint", action="store_true", help="Run v5 ablations")
     args = cli.parse_args()
+    mode = "joint" if args.joint else ("evidence" if args.evidence else "transfer")
     if args.out is None:
-        args.out = Path("runs/evidence" if args.evidence else "runs/transfer")
+        args.out = Path("runs") / mode
     all_rows = []
     args.out.mkdir(parents=True, exist_ok=True)
     for name in args.data:
@@ -111,7 +117,7 @@ def main():
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
             for noisy in [False, True] if name == "emotions" else [False]:
-                for label, p in cases(t, seed, name, noisy, args.evidence):
+                for label, p in cases(t, seed, name, noisy, args.evidence, args.joint):
                     for task, mask in [("hidden", t.hidden), ("holdout", t.holdout)]:
                         results.append(
                             dict(
@@ -126,8 +132,8 @@ def main():
             print(name, seed, flush=True)
         write(args.out / f"ablate_{name}.csv", results)
         all_rows.extend(results)
-    if args.evidence:
-        write(args.out / "evidence_ablation.csv", summary(all_rows))
+    if args.evidence or args.joint:
+        write(args.out / f"{mode}_ablation.csv", summary(all_rows))
 
 
 if __name__ == "__main__":

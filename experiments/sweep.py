@@ -1,6 +1,6 @@
 """Corel5k linear-HSIC ablations at five levels of label missingness.
 
-Use --evidence to run v4. Its summary reports each variant's mean and
+Use --evidence for v4 or --joint for v5. Each reports the mean and
 sample deviation. Deltas and strict wins compare full against that variant.
 """
 
@@ -24,6 +24,12 @@ from nail.transfer import transfer_options, transfer_start
 
 RATES = (10, 20, 30, 40, 50)
 VARIANTS = ("full", "squared", "no_hsic", "bce", "uniform")
+CONTROLS = ("v4", "no_bias_scaling", "no_head_scaling")
+
+
+def variants(joint):
+    # Compute the nonadaptive kernel last. Other methods share one start.
+    return (*VARIANTS[:-1], *CONTROLS, "uniform") if joint else VARIANTS
 
 
 def evaluate(t, seed):
@@ -45,10 +51,15 @@ def evaluate(t, seed):
         yield dict(seed=seed, variant=variant, **metrics(t.y, p, t.hidden))
 
 
-def evaluate_evidence(t, seed, blocks):
+def evaluate_evidence(t, seed, blocks, joint=False):
     weak, mask = t.weak, t.hidden
-    for variant in VARIANTS:
-        cfg = transfer_options(seed=seed, kernel="linear", variant=variant)
+    for variant in variants(joint):
+        cfg = transfer_options(
+            seed=seed,
+            kernel="linear",
+            variant="full" if variant == "v4" else variant,
+            joint=joint and variant != "v4",
+        )
         # All adaptive variants share the same kernel and initialization.
         # Uniform changes both, so refit it on the same visible labels.
         if variant in ("full", "uniform"):
@@ -64,20 +75,24 @@ def evaluate_evidence(t, seed, blocks):
             or (model.trace[:, 1] > model.trace[:, 0] + 1.0e-10).any()
         ):
             raise ValueError("Failed descent check")
+        if variant == "full":
+            initial = model.initial
+        elif variant != "uniform":
+            np.testing.assert_array_equal(model.initial, initial)
         yield dict(seed=seed, variant=variant, **score(t, model.scores(), mask))
         if variant == "full":
             yield dict(seed=seed, variant="start", **score(t, model.initial, mask))
 
 
-def summarize(rows, seeds):
+def summarize(rows, seeds, joint=False):
     by_key = {(r["missing_pct"], r["variant"], r["seed"]): r for r in rows}
-    variants = (*VARIANTS, "start")
-    expected = {(r, v, s) for r in RATES for v in variants for s in seeds}
+    methods = (*variants(joint), "start")
+    expected = {(r, v, s) for r in RATES for v in methods for s in seeds}
     if len(by_key) != len(rows) or set(by_key) != expected:
         raise ValueError("Incomplete or duplicated sweep")
     result = []
     for rate in RATES:
-        for variant in variants:
+        for variant in methods:
             row = {"missing_pct": rate, "variant": variant, "n": len(seeds)}
             for key in FIELDS:
                 values = [float(by_key[rate, variant, s][key]) for s in seeds]
@@ -106,12 +121,23 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
     cli.add_argument("--out", type=Path)
-    cli.add_argument("--evidence", action="store_true", help="Run the v4 sweep")
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--joint", action="store_true", help="Run the v5 sweep and scaling controls"
+    )
+    modes.add_argument("--evidence", action="store_true", help="Run the v4 sweep")
     args = cli.parse_args()
-    if args.evidence and len(set(args.seeds)) != len(args.seeds):
+    extended = args.evidence or args.joint
+    if extended and len(set(args.seeds)) != len(args.seeds):
         cli.error("Use distinct seeds for paired comparisons")
     if args.out is None:
-        args.out = Path("runs/evidence/sweep" if args.evidence else "runs/sweep")
+        args.out = Path(
+            "runs/joint/sweep"
+            if args.joint
+            else "runs/evidence/sweep"
+            if args.evidence
+            else "runs/sweep"
+        )
     args.out.mkdir(parents=True, exist_ok=True)
     data = load("corel5k")
     # Later splits need the same view count but no descriptor copies.
@@ -127,7 +153,7 @@ def main():
             if previous is not None and np.any(previous & ~t.hidden):
                 raise ValueError("Non-nested label masks")
             previous = t.hidden
-            if args.evidence:
+            if extended:
                 if blocks is None:
                     blocks = prepare_blocks(t.raw, t.ox)
                     ids, ox, train = t.ids, t.ox, t.train
@@ -135,7 +161,7 @@ def main():
                     np.testing.assert_array_equal(t.ids, ids)
                     np.testing.assert_array_equal(t.ox, ox)
                     np.testing.assert_array_equal(t.train, train)
-                runs = evaluate_evidence(t, seed, blocks)
+                runs = evaluate_evidence(t, seed, blocks, args.joint)
             else:
                 runs = evaluate(t, seed)
             results.extend(dict(missing_pct=rate, **r) for r in runs)
@@ -143,12 +169,15 @@ def main():
         write(
             args.out / f"corel5k_{seed:02}.csv",
             results,
-            ending="\n" if args.evidence else "\r\n",
+            ending="\n" if extended else "\r\n",
         )
-        if args.evidence:
+        if extended:
             trials.extend(results)
-    if args.evidence:
-        write(args.out / "evidence_sweep.csv", summarize(trials, args.seeds))
+    if extended:
+        write(
+            args.out / ("joint_sweep.csv" if args.joint else "evidence_sweep.csv"),
+            summarize(trials, args.seeds, args.joint),
+        )
 
 
 if __name__ == "__main__":

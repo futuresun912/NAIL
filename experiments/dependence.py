@@ -19,12 +19,12 @@ from nail.refine import prepare_views
 from nail.transfer import transfer_start
 
 
-def compare(t, seed, name):
+def compare(t, seed, name, joint=False):
     weak = t.weak
     prep, rel = prepare_views(t.raw, t.ox, weak, sharpen=True)
     warm = transfer_start(prep, weak, nonempty=name == "pascal07", evidence=True)
     for kernel in ("gaussian", "linear"):
-        cfg = transfer_options(kernel=kernel, seed=seed)
+        cfg = transfer_options(kernel=kernel, seed=seed, joint=joint)
         row = {"dataset": name, "seed": seed, "kernel": kernel}
         scores = {}
         for variant in ("full", "no_hsic"):
@@ -68,8 +68,12 @@ def summarize(rows):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--out", type=Path, default=Path("runs/evidence"))
+    cli.add_argument("--out", type=Path)
+    cli.add_argument("--joint", action="store_true", help="Run v5 instead of v4")
     args = cli.parse_args()
+    mode = "joint" if args.joint else "evidence"
+    if args.out is None:
+        args.out = Path("runs") / mode
     args.out.mkdir(parents=True, exist_ok=True)
     rows = []
     for name in SIZES:
@@ -78,10 +82,10 @@ def main():
             t = split(
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
-            rows.extend(compare(t, seed, name))
+            rows.extend(compare(t, seed, name, args.joint))
             print(name, seed, flush=True)
     write(args.out / "dependence_trials.csv", rows)
-    write(args.out / "evidence_dependence.csv", list(summarize(rows)))
+    write(args.out / f"{mode}_dependence.csv", list(summarize(rows)))
 
 
 if __name__ == "__main__":
