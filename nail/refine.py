@@ -1,0 +1,224 @@
+"""Masked multiview initialization with centered, reliability-weighted kernels."""
+
+import numpy as np
+from scipy.linalg import solve
+
+from .start import Prepared, read_labels
+
+
+def project(a, h):
+    # Fixed signed projection independent of row order and data.
+    j = np.arange(1, a.shape[1] + 1, dtype=float)[:, None]
+    v = np.arange(1, h + 1, dtype=float)
+    signs = np.sign(
+        np.sin(j * (v * 1.61803398875 + 0.37) + j * j * 0.13579 + v * v * 0.31831)
+    )
+    return a @ (signs.astype(a.dtype) / np.sqrt(h).astype(a.dtype))
+
+
+def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None):
+    """Return observed descriptors, a fused row kernel and view weights."""
+    weak = np.asarray(weak, float)
+    ox = np.asarray(ox)
+    if ox.ndim != 2 or not np.isin(ox, [0, 1]).all():
+        raise ValueError("Expected binary sample by view mask")
+    if not isinstance(width, (int, np.integer)) or width < 1:
+        raise ValueError("Projection width must be a positive integer")
+    n, m = ox.shape
+    if (
+        min(n, m) < 1
+        or m != len(xs)
+        or weak.ndim != 2
+        or len(weak) != n
+        or not ox.any(0).all()
+        or not ox.any(1).all()
+    ):
+        raise ValueError("Require one observed view per sample and one sample per view")
+    y, known, prior = read_labels(weak)
+    rng = np.random.default_rng(noise) if noise is not None else None
+    target = (y - prior) * known / np.sqrt(prior * (1 - prior) + 0.03)
+
+    parts = []
+    alignment = []
+    rows = []
+    views = []
+    for v, x in enumerate(xs):
+        if x.ndim != 2 or len(x) != n or x.shape[1] == 0:
+            raise ValueError("Misaligned views")
+        ix = np.flatnonzero(ox[:, v])
+        wide = x.shape[1] > 128
+        a = np.array(x[ix], order="C", dtype=np.float32 if wide else np.float64)
+        if not np.isfinite(a).all():
+            raise ValueError("Non-finite observed entries")
+        if (wide or m >= 4) and a.min() >= 0:
+            a /= np.maximum(a.sum(1, keepdims=True), 1.0e-12)
+            np.sqrt(a, out=a)
+            a -= a.mean(0)
+        else:
+            a = ((a - a.mean(0)) / np.maximum(a.std(0), 1.0e-8)).clip(-4, 4)
+        if rng is not None:
+            z = rng.normal(0.0128, np.sqrt(0.9596), a.shape)
+            a = z if v == 0 else a + z
+        G = (a @ a.T).astype(float)
+        d = np.diag(G)
+        dist = np.maximum(d[:, None] + d - 2 * G, 0.0)
+        np.fill_diagonal(dist, 0.0)
+        K = np.exp(-dist / max(dist.mean(), 1e-8))
+        mean = K.mean(0)
+        K += mean.mean() - mean[:, None] - mean
+        diag = np.diag(K)
+        K /= max(diag.mean(), 1e-8)
+        off = max(1e-12, np.sum(K * K) - np.sum(diag**2))
+        visible = target[ix]
+        t = visible @ visible.T
+        np.fill_diagonal(t, 0.0)
+        alignment.append(np.sum(K * t) / (np.sqrt(off * np.sum(t * t)) + 1e-12))
+        parts.append(K)
+        if wide:
+            a = project(a, min(width, a.shape[1])).astype(float)
+        a = (a - a.mean(0)) / np.maximum(a.std(0), 1e-8)
+        views.append(np.ascontiguousarray(0.5 + np.clip(a, -3, 3) / 6))
+        rows.append(ix)
+    strength = np.maximum(alignment, 0)
+    rel = (strength + 0.5 * strength.mean() + 0.001) if adaptive else np.ones(m)
+    rel = rel / rel.sum()
+    K = np.zeros((n, n))
+    for ix, w, g in zip(rows, rel, parts):
+        K[np.ix_(ix, ix)] += w * g
+    scale = np.sqrt(ox @ rel)
+    np.divide(K, scale[:, None] * scale, out=K)
+    return Prepared(rows, views, K, n), rel
+
+
+def feature_residual(prep, weak, ridge=8.0):
+    """Solve the shared ridge system. With two views use an exact Schur
+    complement when few rows connect the view-specific training blocks.
+    """
+    if not np.isfinite(ridge) or ridge <= 0:
+        raise ValueError("Positive ridge required")
+    y, obs, prior = read_labels(weak)
+    seen = obs.any(1)
+    K = prep.similarity
+    obs_rows = np.flatnonzero(seen)
+    right = (y - prior) * obs
+    correction = np.zeros_like(y)
+
+    def ridge_block(ix, rhs):
+        A = K[np.ix_(ix, ix)]
+        A.flat[:: len(A) + 1] += ridge
+        return solve(A, rhs, assume_a="pos", check_finite=False, overwrite_a=True)
+
+    bridge = obs_rows
+    if len(prep.rows) == 2:
+        bridge = np.intersect1d(prep.rows[0], prep.rows[1], assume_unique=True)
+        bridge = bridge[seen[bridge]]
+    if len(bridge) * 10 < len(obs_rows):
+        # The two exclusive blocks have no common view, so their
+        # cross-kernel is exactly zero. Only the bridge couples them.
+        schur = K[np.ix_(bridge, bridge)] + ridge * np.eye(len(bridge))
+        rhs = right[bridge].copy()
+        solved = []
+        for rows in prep.rows:
+            ix = np.setdiff1d(rows[seen[rows]], bridge, assume_unique=True)
+            if not ix.size:
+                continue
+            B = K[np.ix_(ix, bridge)]
+            result = ridge_block(ix, np.column_stack([right[ix], B]))
+            P, Q = result[:, : y.shape[1]], result[:, y.shape[1] :]
+            schur -= B.T @ Q
+            rhs -= B.T @ P
+            solved.append((rows, ix, P, Q))
+        shared = np.linalg.solve(schur, rhs) if bridge.size else rhs
+        if bridge.size:
+            correction = K[:, bridge] @ shared
+        for rows, ix, P, Q in solved:
+            correction[rows] += K[np.ix_(rows, ix)] @ (P - Q @ shared)
+    else:
+        correction = K[:, seen] @ ridge_block(obs_rows, right[seen])
+    return correction * (seen.sum() / np.maximum(obs.sum(0), 1)), prior
+
+
+def estimates(weak):
+    y, obs, prior = read_labels(weak)
+    known = obs.astype(float)
+    joint = y.T @ y
+    present = y.T @ known
+    count = known.T @ known
+    return y, known, prior, joint, present, count
+
+
+def assoc(weak, f, shrink=6.0, reg=0.25, sub=0):
+    """Estimate shrunken pairwise label effects on jointly observed entries."""
+    y, known, prior, joint, present, count = estimates(weak)
+    delta = (joint + shrink * prior) / (present + shrink) - (
+        present.T - joint + shrink * prior
+    ) / (count - present + shrink)
+    np.fill_diagonal(delta, 0)
+    return (((y - prior - sub * f) * known) @ delta) / (
+        1 + reg * (known @ np.abs(delta))
+    )
+
+
+def conditional(weak, f, shrink=0.2, sub=0):
+    y, obs, prior = read_labels(weak)
+    known = obs.astype(float)
+    count = known.T @ known
+    cov = ((y - prior) * known).T @ ((y - prior) * known) / np.maximum(count, 1)
+    d = np.sqrt(np.maximum(np.diag(cov), 0.01))
+    corr = cov / d[:, None] / d
+    np.fill_diagonal(corr, 1.0)
+    e, V = np.linalg.eigh(corr)
+    A = V @ np.diag(np.maximum(e, 0.01)) @ V.T + np.eye(len(e)) * shrink
+    residual = ((y - prior - sub * f) * known) / d
+    # Inactive coordinates are an identity block with zero right hand
+    # side. Batched solves avoid one Python solver invocation per row.
+    z = np.zeros_like(y)
+    diag = np.arange(len(d))
+    active = np.flatnonzero(known.any(1))
+    for start in range(0, len(active), 512):
+        rows = active[start : start + 512]
+        m = known[rows]
+        block = (m[:, :, None] * A) * m[:, None, :]
+        block[:, diag, diag] += 1 - m
+        b = np.linalg.solve(block, residual[rows, :, None])[..., 0]
+        z[rows] = b @ A
+    return z * d * (1 - known)
+
+
+def refined_start(prep, weak, ridge=8.0, use_labels=True):
+    """Combine the feature residual and a label correction at each row."""
+    f, prior = feature_residual(prep, weak, ridge)
+    c = len(prior)
+    if not use_labels:
+        correction = 0.0
+    elif c <= 16:
+        correction = conditional(weak, f, 0.1, 0.5)
+    elif c <= 32:
+        correction = assoc(weak, f, 6.0, 0.25, 0.0)
+    else:
+        correction = assoc(weak, f, 4.0, 0.05, 0.5)
+    return (prior + f + correction).clip(1e-4, 1 - 1e-4)
+
+
+def refined_options(**overrides):
+    """Return the v2 defaults with only the specified fields replaced."""
+    from .model import Options
+
+    return Options(**({"mu": 100.0, "iterations": 6, "ridge": 8.0} | overrides))
+
+
+def fit_refined(xs, weak, ox, options=None, *, residual=1.0, width=50, noise=None):
+    """V2 estimator. Observed labels only. Call model.scores() to include offsets."""
+    from .model import optimize
+
+    o = options if options is not None else refined_options()
+    if o.mode != "enhanced":
+        raise ValueError("Use fit() for the paper or bias variants")
+    weak = np.asarray(weak, float)
+    prep, rel = prepare_views(
+        xs, ox, weak, adaptive=o.variant != "uniform", width=width, noise=noise
+    )
+    warm = refined_start(prep, weak, o.ridge)
+    return optimize(
+        prep, weak, o, warm, reliability=rel, residual=residual, canonical=True
+    )
