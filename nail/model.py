@@ -27,6 +27,7 @@ class Options:
     tol: float = 1e-6
     variant: str = "full"
     seed: int = 0
+    joint: bool = False
 
     def __post_init__(self):
         if self.mode not in ("paper", "enhanced", "bias") or self.kernel not in (
@@ -34,7 +35,16 @@ class Options:
             "gaussian",
         ):
             raise ValueError("Unknown mode or kernel")
-        if self.variant not in ("full", "squared", "no_hsic", "uniform", "bce"):
+        if not isinstance(self.joint, (bool, np.bool_)) or (
+            self.joint and self.mode != "enhanced"
+        ):
+            raise ValueError(
+                "joint must be Boolean and requires enhanced mode when enabled"
+            )
+        variants = ("full", "squared", "no_hsic", "uniform", "bce")
+        if self.joint:
+            variants += ("no_bias_scaling", "no_head_scaling")
+        if self.variant not in variants:
             raise ValueError("Unknown ablation")
         vals = np.array(
             [self.lam, self.mu, self.ratio, self.sigma, self.ridge, self.tol]
@@ -72,13 +82,22 @@ class Model:
 def simplex(x):
     """Project rows onto the nonnegative simplex of mass k."""
     k = x.shape[1]
+    # The affine projection already solves the constrained problem for
+    # interior rows. Only rows that cross a face need a sort.
+    out = x - (x.mean(axis=1, keepdims=True) - 1.0)
+    active = (out < 0).any(axis=1)
+    if not active.any():
+        return out
+    x = x[active]
     u = -np.sort(-x, axis=1)
     tau = ((np.cumsum(u, axis=1) - k) / np.arange(1, k + 1)).max(axis=1)
-    return np.maximum(x - tau[:, None], 0.0)
+    out[active] = np.maximum(x - tau[:, None], 0.0)
+    return out
 
 
-def initialize(data, weak, o, warm=None, canonical=False):
-    _, _, prior = read_labels(weak)
+def initialize(data, weak, o, warm=None, canonical=False, *, prior=None):
+    if prior is None:
+        _, _, prior = read_labels(weak)
     n, c = weak.shape
     k = max(1, int(o.ratio * min([c] + [x.shape[1] for x in data.views])))
     rng = np.random.default_rng(o.seed)
@@ -238,7 +257,7 @@ def optimize(
     canonical=False,
 ):
     """Block-scaled projected gradient with a joint Armijo acceptance test."""
-    y, obs, _ = read_labels(weak)
+    y, obs, prior = read_labels(weak)
     if len(weak) != data.n:
         raise ValueError("Misaligned labels")
     if warm is not None:
@@ -250,7 +269,7 @@ def optimize(
         ):
             raise ValueError("Warm start must contain one probability per label entry")
     sign = (2 * y - 1) * obs
-    F, U, b = initialize(data, weak, o, warm, canonical)
+    F, U, b = initialize(data, weak, o, warm, canonical, prior=prior)
     initial_logits = F @ U[-1] + b
     offset = None
     if residual:
@@ -274,6 +293,13 @@ def optimize(
         ):
             raise ValueError("Expected strictly positive reliability per view")
         alpha = reliability / reliability.sum()
+    # Use the same large-label regime as the evidence initializer. Scale
+    # directions only. The loss and the Armijo derivative use raw gradients.
+    rescale = o.joint and len(prior) > 32
+    bias_scale = None
+    if rescale and o.variant != "no_bias_scaling":
+        bias_scale = 1.0 / (prior * (1 - prior))
+        bias_scale /= bias_scale.mean()
     step = 1.0
     trace = []
     for _ in range(o.iterations):
@@ -297,6 +323,11 @@ def optimize(
         ]
         du.append(gU[-1] / max(0.25 * o.lam * n * k, 1.0))
         db = gb / max(0.25 * o.lam * n, 1.0)
+        if bias_scale is not None:
+            db *= bias_scale
+        if rescale and o.variant != "no_head_scaling":
+            # gU[-1] has no constant component after centering.
+            du[-1] *= k
         for attempt in range(28):
             ft = F - step * df
             ft = simplex(ft) if o.mode == "enhanced" else ft.clip(min=0)

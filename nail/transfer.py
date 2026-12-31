@@ -1,5 +1,7 @@
 """Two passes of conditional label estimation around one masked kernel solve."""
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.special import expit, logit
 
@@ -16,7 +18,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Return a full v3 configuration. Override only the fields you need."""
+    """Use joint=True to enable the v5 solver and the v4 evidence start."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -118,19 +120,26 @@ def fit_transfer(
     residual=1.0,
     width=50,
     noise=None,
+    both_kernels=False,
 ):
-    """Fit v3 (default) or v4 (evidence=True) on the supplied rows. Missing labels must be NaN.
+    """Fit v3 (default), v4 (evidence=True) or v5 (transfer_options(joint=True)).
+
+    Mark missing labels with NaN. Joint mode implies evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
     Call model.scores() to include the fixed logit offset.
+
+    With both_kernels=True, override options.kernel and return a dictionary
+    keyed by "gaussian" and "linear". The models share preprocessing and
+    warm scores. Each has independent factors and weights.
     """
     o = transfer_options() if options is None else options
     if o.mode != "enhanced":
         raise ValueError("Use fit() for the reference constraints")
     if not all(
         isinstance(v, (bool, np.bool_))
-        for v in (nonempty, propagate, sharpen, evidence)
+        for v in (nonempty, propagate, sharpen, evidence, both_kernels)
     ):
         raise ValueError("Expected Boolean transfer settings")
     weak = np.asarray(weak, float)
@@ -144,8 +153,27 @@ def fit_transfer(
         sharpen=sharpen,
     )
     warm = transfer_start(
-        prep, weak, o.ridge, nonempty=nonempty, propagate=propagate, evidence=evidence
+        prep,
+        weak,
+        o.ridge,
+        nonempty=nonempty,
+        propagate=propagate,
+        evidence=evidence or o.joint,
     )
-    return optimize(
-        prep, weak, o, warm, reliability=rel, residual=residual, canonical=True
-    )
+
+    def fit_one(cfg):
+        return optimize(
+            prep,
+            weak,
+            cfg,
+            warm,
+            reliability=rel.copy() if both_kernels else rel,
+            residual=residual,
+            canonical=True,
+        )
+
+    if both_kernels:
+        # The joint objectives no longer need this dense matrix.
+        prep.similarity = None
+        return {key: fit_one(replace(o, kernel=key)) for key in ("gaussian", "linear")}
+    return fit_one(o)

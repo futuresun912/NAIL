@@ -35,6 +35,20 @@ def _observed_copy(x, ix, dtype):
     return a
 
 
+def _submatrix(a, rows, cols):
+    """Gather a dense submatrix from nonnegative, in-range index arrays."""
+    if not a.flags.c_contiguous or len(rows) * len(cols) < 65536:
+        return a[np.ix_(rows, cols)]
+    out = np.empty((len(rows), len(cols)), dtype=a.dtype)
+    data = a.ravel()
+    # All indices originate from flatnonzero. Using clip here only avoids
+    # np.take's extra output buffer for the default raise mode.
+    for i in range(0, len(rows), 64):
+        ids = rows[i : i + 64, None] * a.shape[1] + cols
+        np.take(data, ids, out=out[i : i + 64], mode="clip")
+    return out
+
+
 def _alignment(kernel, labels):
     """Cosine between off-diagonals of the feature and label Gram matrices."""
     diagonal = np.diag(kernel)
@@ -54,7 +68,7 @@ def _alignment(kernel, labels):
         return 0.0
     if 4 * len(take) < 3 * len(labels):
         labels = labels[take]
-        kernel = kernel[np.ix_(take, take)]
+        kernel = _submatrix(kernel, take, take)
     t = labels @ labels.T
     np.fill_diagonal(t, 0.0)
     return np.vdot(kernel, t) / (np.sqrt(xnorm * np.vdot(t, t)) + 1e-12)
@@ -65,21 +79,62 @@ def _fuse(rows, parts, ox, rel):
     n = len(ox)
     K = np.zeros((n, n))
     scale = np.sqrt(ox @ rel)
+    # For two views with little overlap, normalize in the smaller blocks.
+    # Pairs without a shared view stay zero and need no division.
+    by_view = len(rows) == 2 and np.count_nonzero(ox.all(1)) * 10 < n
     # Each index is unique within its view. Reuse one small block of
     # flat indices for the read and write, with no gather on the first view.
     flat = K.ravel()
     for v, (ix, w, g) in enumerate(zip(rows, rel, parts)):
+        if by_view:
+            local = scale[ix]
         for i in range(0, len(ix), 64):
             ids = ix[i : i + 64, None] * n + ix
             weighted = g[i : i + 64] * w
+            if by_view:
+                weighted /= local[i : i + 64, None]
+                weighted /= local
             if v == 0:
                 flat[ids] = weighted
             else:
                 flat[ids] += weighted
+    if by_view:
+        return K
     for i in range(0, n, 64):
         block = K[i : i + 64]
         block /= scale[i : i + 64, None]
         block /= scale
+    return K
+
+
+def _centered_rbf(a):
+    """Form normalized centered RBF similarities without a second dense float64 buffer."""
+    G = a @ a.T
+    d = np.diag(G).astype(float)
+    # Reuse double precision Gram storage. For float32 inputs promote
+    # directly into each output tile so no full-size copy is needed.
+    dist = np.empty(G.shape) if G.dtype != np.float64 else G
+    for i in range(0, len(d), 64):
+        tile = dist[i : i + 64]
+        np.multiply(G[i : i + 64], -2, out=tile, dtype=float)
+        tile += d[i : i + 64, None] + d
+        np.maximum(tile, 0, out=tile)
+    del G
+    np.fill_diagonal(dist, 0.0)
+    negative_width = -max(dist.mean(), 1e-8)
+    for i in range(0, len(d), 64):
+        tile = dist[i : i + 64]
+        tile /= negative_width
+        np.exp(tile, out=tile)
+    K = dist
+    mean = K.mean(0)
+    adjustment = mean.mean() - mean
+    scale = max((np.diag(K) + adjustment - mean).mean(), 1e-8)
+    for i in range(0, len(d), 64):
+        tile = K[i : i + 64]
+        tile += adjustment[i : i + 64, None]
+        tile -= mean
+        tile /= scale
     return K
 
 
@@ -120,21 +175,7 @@ def prepare_blocks(xs, ox, width=50, noise=None):
         if rng is not None:
             z = rng.normal(0.0128, np.sqrt(0.9596), a.shape)
             a = z if v == 0 else a + z
-        G = (a @ a.T).astype(float, copy=False)
-        d = np.diag(G).copy()
-        dist = d[:, None] + d
-        G *= 2
-        dist -= G
-        del G
-        np.maximum(dist, 0, out=dist)
-        np.fill_diagonal(dist, 0.0)
-        dist /= -max(dist.mean(), 1e-8)
-        K = np.exp(dist, out=dist)
-        mean = K.mean(0)
-        K += (mean.mean() - mean)[:, None]
-        K -= mean
-        diag = np.diag(K)
-        K /= max(diag.mean(), 1e-8)
+        K = _centered_rbf(a)
         parts.append(K)
         if wide:
             a = project(a, min(width, a.shape[1])).astype(float)
@@ -203,7 +244,7 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
     correction = np.zeros_like(y)
 
     def ridge_block(ix, rhs):
-        A = K[np.ix_(ix, ix)]
+        A = _submatrix(K, ix, ix)
         A.flat[:: len(A) + 1] += ridge
         # The transpose is Fortran-contiguous and can be overwritten in place.
         factor = cho_factor(A.T, lower=True, check_finite=False, overwrite_a=True)
@@ -239,12 +280,12 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
             coef = P - Q @ shared
             correction[ix] = right[ix] - ridge * coef
             out = rows[~seen[rows]]
-            correction[out] += K[np.ix_(out, ix)] @ coef
+            correction[out] += _submatrix(K, out, ix) @ coef
     else:
         rhs = right[seen]
         coef = ridge_block(obs_rows, rhs)
         correction[seen] = rhs - ridge * coef
-        correction[~seen] = K[np.ix_(~seen, seen)] @ coef
+        correction[~seen] = _submatrix(K, np.flatnonzero(~seen), obs_rows) @ coef
     if imputed is None:
         correction *= seen.sum() / np.maximum(obs.sum(0), 1)
     return correction, prior
