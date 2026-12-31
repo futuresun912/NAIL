@@ -1,4 +1,4 @@
-"""Compare complete Python and GNU Octave v2 fits on identical masked rows."""
+"""Compare Python and GNU Octave on identical masked rows for v2 or v3."""
 
 import argparse
 import os
@@ -13,15 +13,16 @@ from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import nail
-from nail import Options, fit_refined
-from nail.data import load, split
+from nail import fit_refined, fit_transfer, refined_options, transfer_options
+from nail.data import SIZES, load, split
 
 # Octave receives no hidden labels or masked features.
 NATIVE = """
 addpath(getenv('NAIL_NATIVE_DIR'));
 load('masked.mat');
 for kernel = {'gaussian','linear'}
-    cfg=struct('mode','refined','kernel',kernel{1},'seed',1);
+    cfg=struct('mode',getenv('NAIL_MODE'),'kernel',kernel{1},'seed',1);
+    cfg.nonempty=strcmp(getenv('NAIL_NONEMPTY'),'1');
     [P,M]=nail_enhanced(X,Y,Ox,Oy,cfg);
     initial=M.initial; alpha=M.alpha; beta=M.beta; trace=M.trace;
     save('-v7',[kernel{1} '.mat'],'P','initial','alpha','beta','trace');
@@ -29,13 +30,20 @@ end
 """
 
 
-def check(name, octave):
-    trial = split(load(name), seed=1)
+def check(name, octave, transfer=False):
+    image = name in ("pascal07", "corel5k")
+    nonempty = transfer and name == "pascal07"
+    trial = split(load(name), seed=1, limit=2000 if image else None)
     views = np.empty((1, len(trial.raw)), dtype=object)
     for v, x in enumerate(trial.raw):
-        views[0, v] = np.where(trial.ox[:, v, None], x, np.nan)
+        masked = x.astype(np.float32 if x.shape[1] > 128 else np.float64)
+        masked[~trial.ox[:, v]] = np.nan
+        views[0, v] = masked
+        trial.raw[v] = masked
     env = dict(os.environ)
     env["NAIL_NATIVE_DIR"] = str(Path(nail.__file__).resolve().parents[1] / "matlab")
+    env["NAIL_MODE"] = "transfer" if transfer else "refined"
+    env["NAIL_NONEMPTY"] = str(int(nonempty))
     env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with TemporaryDirectory() as tmp:
         savemat(
@@ -44,8 +52,14 @@ def check(name, octave):
         )
         subprocess.run([octave, "-qf", "--eval", NATIVE], cwd=tmp, env=env, check=True)
         for kernel in ("gaussian", "linear"):
-            cfg = Options(kernel=kernel, seed=1, ridge=8, mu=100, iterations=6)
-            model = fit_refined(list(views[0]), trial.weak, trial.ox, cfg)
+            if transfer:
+                cfg = transfer_options(kernel=kernel, seed=1)
+                model = fit_transfer(
+                    trial.raw, trial.weak, trial.ox, cfg, nonempty=nonempty
+                )
+            else:
+                cfg = refined_options(kernel=kernel, seed=1)
+                model = fit_refined(trial.raw, trial.weak, trial.ox, cfg)
             ref = loadmat(Path(tmp) / f"{kernel}.mat")
             scores = model.scores()
             err = abs(scores - ref["P"])
@@ -61,11 +75,12 @@ def check(name, octave):
                 ("beta", model.beta),
                 ("trace", model.trace),
             ]:
+                # Image descriptors use single-precision products and reductions.
                 np.testing.assert_allclose(
                     actual,
                     ref[field],
-                    rtol=1e-8,
-                    atol=1e-9,
+                    rtol=1e-5 if image else 1e-8,
+                    atol=1e-5 if image else 1e-9,
                     err_msg=f"{name} {kernel} {field}",
                 )
 
@@ -74,8 +89,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--octave", default="octave-cli")
     parser.add_argument(
+        "--transfer", action="store_true", help="Compare v3 instead of v2"
+    )
+    parser.add_argument(
         "--data",
-        choices=["emotions", "yeast"],
+        choices=list(SIZES),
         nargs="+",
         default=["emotions", "yeast"],
     )
@@ -85,4 +103,4 @@ if __name__ == "__main__":
     )
     with threadpool_limits(limits=1):
         for name in args.data:
-            check(name, octave)
+            check(name, octave, args.transfer)
