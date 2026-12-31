@@ -1,0 +1,18 @@
+# Local datasets, raw predictions and experiment output
+*.mat
+*.arff
+*.npz
+*.npy
+*.bundle
+*.zip
+runs/
+native_emotions.csv
+# Local environments, caches and editor files
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+*.asv
+octave-workspace
