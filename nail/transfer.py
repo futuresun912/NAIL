@@ -1,9 +1,17 @@
 """Two passes of conditional label estimation around one masked kernel solve."""
 
 import numpy as np
+from scipy.special import expit, logit
 
 from .model import optimize
-from .refine import assoc, conditional, feature_residual, prepare_views, refined_options
+from .refine import (
+    _association,
+    conditional,
+    estimates,
+    feature_residual,
+    prepare_views,
+    refined_options,
+)
 from .start import read_labels
 
 
@@ -27,26 +35,71 @@ def _row_adjustment(warm, y, observed):
     return np.minimum(warm, 1.0 - 1.0e-4)
 
 
-def transfer_start(prep, weak, ridge=4.0, *, nonempty=False, propagate=True):
-    """Propagate label residuals through views, then correct conditional errors.
+def _log_evidence(terms, diagonal, ridge, soft, feature):
+    """Combine conditional evidence with a diagonal correction to kernel scores.
 
-    The observed mask stays fixed. Soft values never become training labels
-    in the focal loss. Setting propagate=False removes the first label pass.
+    The leverage is a regularized proxy, not an exact leave-one-out solve.
+    Center the feature multipliers across the transductive sample.
     """
-    y, observed, prior = read_labels(weak)
-    c = y.shape[1]
+    y, known, prior, joint, present, _ = terms
+    large = len(prior) > 32
+    strength = 4.0 if large else 5.0
+    # co[j, i] estimates P(label i positive | label j positive).
+    # The diagonal must have zero log-lift even on observed entries.
+    co = (joint + strength * prior) / (present + strength)
+    np.fill_diagonal(co, prior)
+    positive = np.log(co / prior)
+    negative = np.log1p(-co) - np.log1p(-prior)
+    evidence = (y @ positive.T) / np.maximum(1, y.sum(1, keepdims=True))
+    evidence += (known - y) @ negative.T
 
-    def estimate(f):
-        if c <= 16:
-            return conditional(weak, f, 0.1, 1.0)
-        if c <= 32:
-            return assoc(weak, f, 6.0, 0.25, 1.0)
-        return assoc(weak, f, 4.0, 0.05, 1.0)
+    # Remove the approximate contribution of the row's own target, including
+    # its imputed entries. Completely unlabeled rows have no such target.
+    leverage = (diagonal / (ridge + 0.5) * known.any(1))[:, None]
+    right = (y - prior) * known + soft * (1 - known)
+    corrected = feature + leverage * (feature - right)
+    variance = prior * (1 - prior) + (0.01 if large else 0.03)
+    lift = np.clip(6.0 * corrected / np.sqrt(variance), -8.0, 8.0)
+    center = np.log(np.exp(lift).mean(0))
+    return expit(logit(prior) + evidence + lift - (0.5 if large else 1.0) * center)
 
-    start = estimate(0.0) if propagate else np.zeros_like(y)
-    f, _ = feature_residual(prep, weak, ridge, imputed=start)
-    scale = 1.5 if c <= 16 else 2.0
-    warm = (prior + scale * f + estimate(f)).clip(1.0e-4, 1 - 1.0e-4)
+
+def transfer_start(
+    prep, weak, ridge=4.0, *, nonempty=False, propagate=True, evidence=False
+):
+    """Estimate missing labels without changing the observed training mask.
+
+    The v3 additive correction remains the default. With evidence=True,
+    v4 uses covariance compensation up to 16 labels and log evidence above.
+    """
+    if not all(
+        isinstance(v, (bool, np.bool_)) for v in (nonempty, propagate, evidence)
+    ):
+        raise ValueError("Expected Boolean transfer settings")
+    if weak.shape[1] <= 16:
+        y, observed, prior = read_labels(weak)
+        soft = conditional(weak, 0.0, 0.1, 1.0) if propagate else np.zeros_like(y)
+        f, _ = feature_residual(prep, weak, ridge, imputed=soft)
+        correction = conditional(weak, f, 0.1, 1.0)
+        warm = prior + 1.5 * f + (1.1 if evidence else 1.0) * correction
+    else:
+        terms = estimates(weak)
+        y, known, prior = terms[:3]
+        observed = known.astype(bool)
+        large = len(prior) > 32
+        delta, denom = (
+            _association(terms, 4.0, 0.05) if large else _association(terms, 6.0, 0.25)
+        )
+        residual = (y - prior) * known
+        soft = (residual @ delta) / denom if propagate else np.zeros_like(y)
+        f, _ = feature_residual(prep, weak, ridge, imputed=soft)
+        if evidence:
+            warm = _log_evidence(terms, prep.similarity.diagonal(), ridge, soft, f)
+        if not evidence or large:
+            correction = (((y - prior - f) * known) @ delta) / denom
+            additive = prior + 2.0 * f + correction
+            warm = 0.5 * (warm + additive.clip(0, 1)) if evidence else additive
+    warm = warm.clip(1.0e-4, 1 - 1.0e-4)
     if nonempty:
         return _row_adjustment(warm, y, observed)
     return warm
@@ -61,11 +114,12 @@ def fit_transfer(
     nonempty=False,
     propagate=True,
     sharpen=True,
+    evidence=False,
     residual=1.0,
     width=50,
     noise=None,
 ):
-    """Fit v3 on the supplied rows. Missing labels must be NaN.
+    """Fit v3 (default) or v4 (evidence=True) on the supplied rows. Missing labels must be NaN.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
@@ -74,7 +128,10 @@ def fit_transfer(
     o = transfer_options() if options is None else options
     if o.mode != "enhanced":
         raise ValueError("Use fit() for the reference constraints")
-    if not all(isinstance(v, (bool, np.bool_)) for v in (nonempty, propagate, sharpen)):
+    if not all(
+        isinstance(v, (bool, np.bool_))
+        for v in (nonempty, propagate, sharpen, evidence)
+    ):
         raise ValueError("Expected Boolean transfer settings")
     weak = np.asarray(weak, float)
     prep, rel = prepare_views(
@@ -86,7 +143,9 @@ def fit_transfer(
         noise=noise,
         sharpen=sharpen,
     )
-    warm = transfer_start(prep, weak, o.ridge, nonempty=nonempty, propagate=propagate)
+    warm = transfer_start(
+        prep, weak, o.ridge, nonempty=nonempty, propagate=propagate, evidence=evidence
+    )
     return optimize(
         prep, weak, o, warm, reliability=rel, residual=residual, canonical=True
     )

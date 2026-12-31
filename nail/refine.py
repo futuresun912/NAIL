@@ -1,5 +1,6 @@
 """Observed-only kernels and shared Cholesky solves for NAIL."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
@@ -23,30 +24,82 @@ def project(a, h):
     return a @ _projection(a.shape[1], h, a.dtype)
 
 
-def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=False):
-    """Return observed descriptors, a fused row kernel and view weights."""
-    weak = np.asarray(weak, float)
+def _observed_copy(x, ix, dtype):
+    """Private C-order array, bounding the temporary when conversion is needed."""
+    if x.dtype == dtype or len(ix) * x.shape[1] < 262144:
+        return np.asarray(x[ix], order="C", dtype=dtype)
+    a = np.empty((len(ix), x.shape[1]), dtype=dtype)
+    step = max(1, 131072 // x.shape[1])
+    for i in range(0, len(ix), step):
+        a[i : i + step] = x[ix[i : i + step]]
+    return a
+
+
+def _alignment(kernel, labels):
+    """Cosine between off-diagonals of the feature and label Gram matrices."""
+    diagonal = np.diag(kernel)
+    xnorm = max(1e-12, np.vdot(kernel, kernel) - np.sum(diagonal**2))
+    # T = labels @ labels.T vanishes on every entirely unlabeled row.
+    # With few labels the trace identities avoid materializing T altogether.
+    if labels.shape[1] * 8 < len(labels):
+        zz = labels.T @ labels
+        d = np.einsum("ij,ij->i", labels, labels)
+        ynorm = np.vdot(zz, zz) - np.vdot(d, d)
+        if ynorm > 1e-10 * np.vdot(zz, zz):
+            cross = np.vdot(labels, kernel @ labels) - diagonal @ d
+            return cross / (np.sqrt(xnorm * ynorm) + 1e-12)
+    # Also handles degenerate inputs without subtracting nearly equal terms.
+    take = np.flatnonzero(labels.any(1))
+    if len(take) < 2:
+        return 0.0
+    if 4 * len(take) < 3 * len(labels):
+        labels = labels[take]
+        kernel = kernel[np.ix_(take, take)]
+    t = labels @ labels.T
+    np.fill_diagonal(t, 0.0)
+    return np.vdot(kernel, t) / (np.sqrt(xnorm * np.vdot(t, t)) + 1e-12)
+
+
+def _fuse(rows, parts, ox, rel):
+    """Scatter each observed block into the joint, row-normalized kernel."""
+    n = len(ox)
+    K = np.zeros((n, n))
+    scale = np.sqrt(ox @ rel)
+    # Each index is unique within its view. Reuse one small block of
+    # flat indices for the read and write, with no gather on the first view.
+    flat = K.ravel()
+    for v, (ix, w, g) in enumerate(zip(rows, rel, parts)):
+        for i in range(0, len(ix), 64):
+            ids = ix[i : i + 64, None] * n + ix
+            weighted = g[i : i + 64] * w
+            if v == 0:
+                flat[ids] = weighted
+            else:
+                flat[ids] += weighted
+    for i in range(0, n, 64):
+        block = K[i : i + 64]
+        block /= scale[i : i + 64, None]
+        block /= scale
+    return K
+
+
+def prepare_blocks(xs, ox, width=50, noise=None):
+    """Compute label-independent view kernels once for a fixed feature mask.
+
+    Create a new object if row order, features, observation mask, projection
+    width or noise change. No label counts or alignments are cached.
+    """
     ox = np.asarray(ox)
     if ox.ndim != 2 or not np.isin(ox, [0, 1]).all():
         raise ValueError("Expected binary sample by view mask")
     if not isinstance(width, (int, np.integer)) or width < 1:
         raise ValueError("Projection width must be a positive integer")
     n, m = ox.shape
-    if (
-        min(n, m) < 1
-        or m != len(xs)
-        or weak.ndim != 2
-        or len(weak) != n
-        or not ox.any(0).all()
-        or not ox.any(1).all()
-    ):
+    if min(n, m) < 1 or m != len(xs) or not ox.any(0).all() or not ox.any(1).all():
         raise ValueError("Require one observed view per sample and one sample per view")
-    y, known, prior = read_labels(weak)
     rng = np.random.default_rng(noise) if noise is not None else None
-    target = (y - prior) * known / np.sqrt(prior * (1 - prior) + 0.03)
 
     parts = []
-    alignment = []
     rows = []
     views = []
     for v, x in enumerate(xs):
@@ -55,7 +108,7 @@ def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=
         ix = np.flatnonzero(ox[:, v])
         wide = x.shape[1] > 128
         # Integer indexing creates a private copy, so in-place preprocessing is safe.
-        a = np.asarray(x[ix], order="C", dtype=np.float32 if wide else np.float64)
+        a = _observed_copy(x, ix, np.float32 if wide else np.float64)
         if not np.isfinite(a).all():
             raise ValueError("Non-finite observed entries")
         if (wide or m >= 4) and a.min() >= 0:
@@ -68,11 +121,11 @@ def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=
             z = rng.normal(0.0128, np.sqrt(0.9596), a.shape)
             a = z if v == 0 else a + z
         G = (a @ a.T).astype(float, copy=False)
-        d = np.diag(G)
+        d = np.diag(G).copy()
         dist = d[:, None] + d
         G *= 2
         dist -= G
-        del d, G
+        del G
         np.maximum(dist, 0, out=dist)
         np.fill_diagonal(dist, 0.0)
         dist /= -max(dist.mean(), 1e-8)
@@ -82,32 +135,52 @@ def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=
         K -= mean
         diag = np.diag(K)
         K /= max(diag.mean(), 1e-8)
-        off = max(1e-12, np.vdot(K, K) - np.sum(diag**2))
-        visible = target[ix]
-        t = visible @ visible.T
-        np.fill_diagonal(t, 0.0)
-        alignment.append(np.vdot(K, t) / (np.sqrt(off * np.vdot(t, t)) + 1e-12))
         parts.append(K)
-        del t
         if wide:
             a = project(a, min(width, a.shape[1])).astype(float)
         a = (a - a.mean(0)) / np.maximum(a.std(0), 1e-8)
         views.append(np.ascontiguousarray(0.5 + np.clip(a, -3, 3) / 6))
         rows.append(ix)
-    strength = np.maximum(alignment, 0)
-    rel = (strength + 0.5 * strength.mean() + 0.001) if adaptive else np.ones(m)
-    rel = rel / rel.sum()
-    if sharpen and m >= 4:
-        rel = rel**4
+    return ViewBlocks(ox.astype(bool, copy=True), rows, views, parts)
+
+
+@dataclass(frozen=True)
+class ViewBlocks:
+    """Preprocessed view blocks for one set of observed feature rows."""
+
+    ox: np.ndarray
+    rows: list
+    views: list
+    parts: list
+
+    def combine(self, weak, *, adaptive=True, sharpen=False):
+        """Recompute weights and a fresh fused kernel for the supplied labels."""
+        weak = np.asarray(weak, float)
+        n, m = self.ox.shape
+        if weak.ndim != 2 or len(weak) != n:
+            raise ValueError("Misaligned labels")
+        y, known, prior = read_labels(weak)
+        if adaptive:
+            target = (y - prior) * known / np.sqrt(prior * (1 - prior) + 0.03)
+            alignment = [
+                _alignment(g, target[ix]) for g, ix in zip(self.parts, self.rows)
+            ]
+            strength = np.maximum(alignment, 0)
+            rel = strength + 0.5 * strength.mean() + 0.001
+        else:
+            rel = np.ones(m)
         rel /= rel.sum()
-    K = np.zeros((n, n))
-    for ix, w, g in zip(rows, rel, parts):
-        g *= w
-        K[np.ix_(ix, ix)] += g
-    scale = np.sqrt(ox @ rel)
-    K /= scale[:, None]
-    K /= scale
-    return Prepared(rows, views, K, n), rel
+        if sharpen and m >= 4:
+            rel = rel**4
+            rel /= rel.sum()
+        kernel = _fuse(self.rows, self.parts, self.ox, rel)
+        return Prepared(self.rows, self.views, kernel, n), rel
+
+
+def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=False):
+    """Return observed descriptors, a fused row kernel and view weights."""
+    blocks = prepare_blocks(xs, ox, width=width, noise=noise)
+    return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen)
 
 
 def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
@@ -186,16 +259,26 @@ def estimates(weak):
     return y, known, prior, joint, present, count
 
 
-def assoc(weak, f, shrink=6.0, reg=0.25, sub=0):
-    """Estimate shrunken pairwise label effects on jointly observed entries."""
-    y, known, prior, joint, present, count = estimates(weak)
+def _association(terms, shrink, reg):
+    _, known, prior, joint, present, count = terms
     delta = (joint + shrink * prior) / (present + shrink) - (
         present.T - joint + shrink * prior
     ) / (count - present + shrink)
     np.fill_diagonal(delta, 0)
-    return (((y - prior - sub * f) * known) @ delta) / (
-        1 + reg * (known @ np.abs(delta))
-    )
+    return delta, 1 + reg * (known @ np.abs(delta))
+
+
+def association_map(weak, shrink=6.0, reg=0.25):
+    """Return label effects and per-entry divisors reusable for this weak matrix."""
+    return _association(estimates(weak), shrink, reg)
+
+
+def assoc(weak, f, shrink=6.0, reg=0.25, sub=0):
+    """Estimate shrunken pairwise label effects on jointly observed entries."""
+    terms = estimates(weak)
+    y, known, prior = terms[:3]
+    delta, denom = _association(terms, shrink, reg)
+    return (((y - prior - sub * f) * known) @ delta) / denom
 
 
 def conditional(weak, f, shrink=0.2, sub=0):
