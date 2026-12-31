@@ -9,6 +9,9 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % Set opts.mode='refined' for centered kernels, signed projection, reliability
 % weighting, masked conditional label estimates and residual offsets (v2).
 % Set opts.mode='transfer' for a two-pass initialization and two updates (v3).
+% Set opts.mode='evidence' for v4 with the same defaults and ablation flags.
+% It adds a stronger conditional correction for small label spaces and
+% combines feature and observed label evidence for larger ones.
 % Set opts.nonempty=true only if samples must have at least one positive
 % label. This opt-in prior affects partially observed all-negative rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
@@ -352,9 +355,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = strcmpi(opts.mode,'transfer');
+transfer = strcmpi(opts.mode,'transfer') || strcmpi(opts.mode,'evidence');
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined or transfer with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer or evidence with nail_enhanced.');
 end
 o.residual = 1;
 if transfer

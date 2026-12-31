@@ -8,8 +8,10 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % 'uniform' averages observed view kernels with equal weights.
 % opts.mode='transfer' sets ridge to 4 by default, transfers soft label
 % residuals through the kernel, then conditions on remaining residuals.
-% In this mode opts.nonempty defaults to false and can be enabled for
-% datasets with a guaranteed positive label in every sample.
+% opts.mode='evidence' adjusts the conditional correction up to 16 labels,
+% and uses observed label likelihoods and a diagonal kernel correction
+% for larger label spaces. In both modes opts.nonempty defaults to false.
+% Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
 if ~isscalar(opts) || ~isstruct(opts)
     error('NAIL:Options','opts must be a scalar structure.');
@@ -34,7 +36,8 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.transfer=isfield(opts,'mode') && strcmpi(opts.mode,'transfer');
+opts.evidence=isfield(opts,'mode') && strcmpi(opts.mode,'evidence');
+opts.transfer=opts.evidence || (isfield(opts,'mode') && strcmpi(opts.mode,'transfer'));
 if ~isfield(opts,'ridge')
     if opts.transfer, opts.ridge=4; else, opts.ridge=8; end
 end
@@ -74,15 +77,13 @@ c=size(y,2);
 if c<=16
     [A,d]=conditional_map(y,known,prior,0.1);
     estimate=@(r) condition_rows(A,d,r,known);
-    scale=1.5;
 else
     if c<=32
-        [delta,denom]=association_map(y,known,prior,6,0.25);
+        [delta,denom,joint,present]=association_map(y,known,prior,6,0.25);
     else
-        [delta,denom]=association_map(y,known,prior,4,0.05);
+        [delta,denom,joint,present]=association_map(y,known,prior,4,0.05);
     end
     estimate=@(r) (r*delta)./denom;
-    scale=2;
 end
 seen=any(known,2);
 residual=(y-prior).*known;
@@ -98,8 +99,20 @@ f=zeros(size(y));
 % K_LL * coef equals rhs - ridge * coef on the labeled rows.
 f(seen,:)=rhs-o.ridge*coef;
 if any(~seen), f(~seen,:)=K(~seen,seen)*coef; end
-correction=estimate((y-prior-f).*known);
-warm=min(1-1e-4,max(1e-4,prior+scale*f+correction));
+if c<=16
+    correction=estimate((y-prior-f).*known);
+    if o.evidence, correction=1.1*correction; end
+    warm=prior+1.5*f+correction;
+elseif o.evidence
+    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,y,known,prior,joint,present);
+    if c>32
+        linear=prior+2*f+estimate((y-prior-f).*known);
+        warm=0.5*(warm+min(1,max(0,linear)));
+    end
+else
+    warm=prior+2*f+estimate((y-prior-f).*known);
+end
+warm=min(1-1e-4,max(1e-4,warm));
 if o.nonempty
     % Approximate conditioning on at least one missing positive, restricted
     % to partially labeled rows without any observed positive.
@@ -115,11 +128,34 @@ if o.nonempty
 end
 end
 
+function warm=evidence_scores(d,ridge,f,rhs,seen,y,known,prior,joint,present)
+% Use each target's co-occurrence counts with visible positive and
+% negative labels. The diagonal contributes zero log evidence.
+c=size(y,2);
+if c<=32
+    shrink=5; offset=0.03; center=1;
+else
+    shrink=4; offset=0.01; center=0.5;
+end
+co=(joint+shrink*prior)./(present+shrink);
+co(1:c+1:end)=prior;
+pos=log(co')-log(prior');
+neg=log1p(-co')-log1p(-prior');
+evidence=(y*pos)./max(1,sum(y,2))+(known-y)*neg;
+% Diagonal approximation using the same right-hand side as the ridge
+% solve. Rows excluded from that solve have no self influence.
+leverage=d(seen)./(d(seen)+ridge+0.5);
+f(seen,:)=(f(seen,:)-leverage.*rhs)./(1-leverage);
+feature=min(8,max(-8,f.*(6./sqrt(prior.*(1-prior)+offset))));
+logits=log(prior./(1-prior))+evidence+feature-center*log(mean(exp(feature),1));
+warm=1./(1+exp(-logits));
+end
+
 function [views,rows,K,rel] = prepare_views(X,Ox,y,known,prior,o)
 [n,m]=size(Ox);
-target = (y-prior).*known./sqrt(prior.*(1-prior)+0.03);
-T = target*target';
-T(1:n+1:end)=0;
+if o.adaptive
+    target=(y-prior).*known./sqrt(prior.*(1-prior)+0.03);
+end
 parts = cell(1,m);
 views = cell(1,m);
 rows = cell(1,m);
@@ -154,10 +190,7 @@ for v=1:m
     mu=mean(h,1);
     h=h+mean(mu)-mu'-mu;
     h=h/max(mean(diag(h)),1e-8);
-    % Exclude self-pairs in both factors of the alignment.
-    t=T(ix,ix);
-    energy=max(1e-12,sum(h(:).^2)-sum(diag(h).^2));
-    align(v)=sum(h(:).*t(:))/(sqrt(energy*sum(t(:).^2))+1e-12);
+    if o.adaptive, align(v)=alignment(h,target(ix,:)); end
     parts{v}=h;
     if wide
         a=project(a,min(o.maxDim,size(a,2)));
@@ -179,9 +212,39 @@ K=zeros(n);
 for v=1:m
     ix=rows{v};
     K(ix,ix)=K(ix,ix)+rel(v)*parts{v};
+    parts{v}=[];
 end
 scale=sqrt(double(Ox)*rel');
-K=K./(scale*scale');
+K=K./scale;
+K=K./scale';
+end
+
+function value=alignment(h,z)
+% Compare off-diagonal entries. For few labels use the trace identity
+% <H,ZZ'> = <Z,HZ> to avoid materializing a sample-by-sample label Gram.
+d=diag(h);
+energy=max(1e-12,h(:)'*h(:)-d'*d);
+if 8*size(z,2)<size(z,1)
+    gram=z'*z;
+    total=gram(:)'*gram(:);
+    norm2=sum(z.^2,2);
+    off=total-norm2'*norm2;
+    if off>1e-10*total
+        hz=h*z;
+        value=(z(:)'*hz(:)-d'*norm2)/(sqrt(energy*off)+1e-12);
+        return
+    end
+end
+% The direct formula also handles cancellation when labels are sparse.
+active=any(z,2);
+if nnz(active)<2, value=0; return; end
+if 4*nnz(active)<3*size(z,1)
+    z=z(active,:);
+    h=h(active,active);
+end
+t=z*z';
+t(1:size(t,1)+1:end)=0;
+value=(h(:)'*t(:))/(sqrt(energy*(t(:)'*t(:)))+1e-12);
 end
 
 function b=project(a,h)
@@ -209,7 +272,7 @@ function z=association(y,known,prior,f,shrink,reg,sub)
 z=(((y-prior-sub*f).*known)*delta)./denom;
 end
 
-function [delta,denom]=association_map(y,known,prior,shrink,reg)
+function [delta,denom,joint,present]=association_map(y,known,prior,shrink,reg)
 % Shrink the positive-versus-negative differences to the column priors.
 joint=y'*y;
 present=y'*known;
