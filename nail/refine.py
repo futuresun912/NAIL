@@ -1,22 +1,29 @@
-"""Masked multiview initialization with centered, reliability-weighted kernels."""
+"""Observed-only kernels and shared Cholesky solves for NAIL."""
+
+from functools import lru_cache
 
 import numpy as np
-from scipy.linalg import solve
+from scipy.linalg import cho_factor, cho_solve
 
 from .start import Prepared, read_labels
 
 
-def project(a, h):
+@lru_cache(maxsize=4)
+def _projection(d, h, dtype):
     # Fixed signed projection independent of row order and data.
-    j = np.arange(1, a.shape[1] + 1, dtype=float)[:, None]
+    j = np.arange(1, d + 1, dtype=float)[:, None]
     v = np.arange(1, h + 1, dtype=float)
     signs = np.sign(
         np.sin(j * (v * 1.61803398875 + 0.37) + j * j * 0.13579 + v * v * 0.31831)
     )
-    return a @ (signs.astype(a.dtype) / np.sqrt(h).astype(a.dtype))
+    return signs.astype(dtype) / np.sqrt(h).astype(dtype)
 
 
-def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None):
+def project(a, h):
+    return a @ _projection(a.shape[1], h, a.dtype)
+
+
+def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=False):
     """Return observed descriptors, a fused row kernel and view weights."""
     weak = np.asarray(weak, float)
     ox = np.asarray(ox)
@@ -47,7 +54,8 @@ def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None):
             raise ValueError("Misaligned views")
         ix = np.flatnonzero(ox[:, v])
         wide = x.shape[1] > 128
-        a = np.array(x[ix], order="C", dtype=np.float32 if wide else np.float64)
+        # Integer indexing creates a private copy, so in-place preprocessing is safe.
+        a = np.asarray(x[ix], order="C", dtype=np.float32 if wide else np.float64)
         if not np.isfinite(a).all():
             raise ValueError("Non-finite observed entries")
         if (wide or m >= 4) and a.min() >= 0:
@@ -59,21 +67,28 @@ def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None):
         if rng is not None:
             z = rng.normal(0.0128, np.sqrt(0.9596), a.shape)
             a = z if v == 0 else a + z
-        G = (a @ a.T).astype(float)
+        G = (a @ a.T).astype(float, copy=False)
         d = np.diag(G)
-        dist = np.maximum(d[:, None] + d - 2 * G, 0.0)
+        dist = d[:, None] + d
+        G *= 2
+        dist -= G
+        del d, G
+        np.maximum(dist, 0, out=dist)
         np.fill_diagonal(dist, 0.0)
-        K = np.exp(-dist / max(dist.mean(), 1e-8))
+        dist /= -max(dist.mean(), 1e-8)
+        K = np.exp(dist, out=dist)
         mean = K.mean(0)
-        K += mean.mean() - mean[:, None] - mean
+        K += (mean.mean() - mean)[:, None]
+        K -= mean
         diag = np.diag(K)
         K /= max(diag.mean(), 1e-8)
-        off = max(1e-12, np.sum(K * K) - np.sum(diag**2))
+        off = max(1e-12, np.vdot(K, K) - np.sum(diag**2))
         visible = target[ix]
         t = visible @ visible.T
         np.fill_diagonal(t, 0.0)
-        alignment.append(np.sum(K * t) / (np.sqrt(off * np.sum(t * t)) + 1e-12))
+        alignment.append(np.vdot(K, t) / (np.sqrt(off * np.vdot(t, t)) + 1e-12))
         parts.append(K)
+        del t
         if wide:
             a = project(a, min(width, a.shape[1])).astype(float)
         a = (a - a.mean(0)) / np.maximum(a.std(0), 1e-8)
@@ -82,15 +97,20 @@ def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None):
     strength = np.maximum(alignment, 0)
     rel = (strength + 0.5 * strength.mean() + 0.001) if adaptive else np.ones(m)
     rel = rel / rel.sum()
+    if sharpen and m >= 4:
+        rel = rel**4
+        rel /= rel.sum()
     K = np.zeros((n, n))
     for ix, w, g in zip(rows, rel, parts):
-        K[np.ix_(ix, ix)] += w * g
+        g *= w
+        K[np.ix_(ix, ix)] += g
     scale = np.sqrt(ox @ rel)
-    np.divide(K, scale[:, None] * scale, out=K)
+    K /= scale[:, None]
+    K /= scale
     return Prepared(rows, views, K, n), rel
 
 
-def feature_residual(prep, weak, ridge=8.0):
+def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
     """Solve the shared ridge system. With two views use an exact Schur
     complement when few rows connect the view-specific training blocks.
     """
@@ -101,13 +121,23 @@ def feature_residual(prep, weak, ridge=8.0):
     K = prep.similarity
     obs_rows = np.flatnonzero(seen)
     right = (y - prior) * obs
+    if imputed is not None:
+        # A conditional estimate replaces the zero residual for unknown
+        # entries. Keep the observed right-hand side exactly unchanged.
+        if imputed.shape != y.shape or not np.isfinite(imputed).all():
+            raise ValueError("Expected finite conditional residuals matching labels")
+        right[~obs] = imputed[~obs]
     correction = np.zeros_like(y)
 
     def ridge_block(ix, rhs):
         A = K[np.ix_(ix, ix)]
         A.flat[:: len(A) + 1] += ridge
-        return solve(A, rhs, assume_a="pos", check_finite=False, overwrite_a=True)
+        # The transpose is Fortran-contiguous and can be overwritten in place.
+        factor = cho_factor(A.T, lower=True, check_finite=False, overwrite_a=True)
+        return cho_solve(factor, rhs, check_finite=False)
 
+    # K_LL coef = right - ridge * coef. Form explicit kernel products
+    # only for rows without observed labels (L indexes rows with labels).
     bridge = obs_rows
     if len(prep.rows) == 2:
         bridge = np.intersect1d(prep.rows[0], prep.rows[1], assume_unique=True)
@@ -130,12 +160,21 @@ def feature_residual(prep, weak, ridge=8.0):
             solved.append((rows, ix, P, Q))
         shared = np.linalg.solve(schur, rhs) if bridge.size else rhs
         if bridge.size:
-            correction = K[:, bridge] @ shared
+            correction[bridge] = right[bridge] - ridge * shared
+            correction[~seen] = K[np.ix_(~seen, bridge)] @ shared
         for rows, ix, P, Q in solved:
-            correction[rows] += K[np.ix_(rows, ix)] @ (P - Q @ shared)
+            coef = P - Q @ shared
+            correction[ix] = right[ix] - ridge * coef
+            out = rows[~seen[rows]]
+            correction[out] += K[np.ix_(out, ix)] @ coef
     else:
-        correction = K[:, seen] @ ridge_block(obs_rows, right[seen])
-    return correction * (seen.sum() / np.maximum(obs.sum(0), 1)), prior
+        rhs = right[seen]
+        coef = ridge_block(obs_rows, rhs)
+        correction[seen] = rhs - ridge * coef
+        correction[~seen] = K[np.ix_(~seen, seen)] @ coef
+    if imputed is None:
+        correction *= seen.sum() / np.maximum(obs.sum(0), 1)
+    return correction, prior
 
 
 def estimates(weak):

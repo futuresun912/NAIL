@@ -3,13 +3,16 @@
 from .model import Model, Options, fit, optimize
 from .refine import fit_refined, refined_options
 from .start import prepare
+from .transfer import fit_transfer, transfer_options
 
 __all__ = [
     "Model",
     "Options",
     "fit",
     "fit_refined",
+    "fit_transfer",
     "optimize",
     "prepare",
     "refined_options",
+    "transfer_options",
 ]
