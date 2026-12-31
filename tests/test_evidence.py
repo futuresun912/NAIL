@@ -2,12 +2,13 @@
 
 import unittest
 
-import nail
 import numpy as np
+from scipy.special import expit, logit
+
+import nail
 from nail.data import split
 from nail.refine import estimates, prepare_blocks, prepare_views
 from nail.transfer import _log_evidence, transfer_start
-from scipy.special import expit, logit
 
 
 class EvidenceTests(unittest.TestCase):

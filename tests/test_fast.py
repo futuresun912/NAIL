@@ -3,13 +3,68 @@
 import unittest
 
 import numpy as np
-from nail.refine import _alignment, _fuse, _observed_copy, assoc, association_map
+
+from nail.refine import (
+    _alignment,
+    _centered_rbf,
+    _fuse,
+    _observed_copy,
+    _submatrix,
+    assoc,
+    association_map,
+)
 from nail.start import read_labels
 
 
 class KernelTests(unittest.TestCase):
     def setUp(self):
         self.rng = np.random.default_rng(98)
+
+    def test_tiled_rbf(self):
+        for dt in (np.float32, np.float64):
+            for constant in (False, True):
+                x = self.rng.normal(size=(139, 23)).astype(dt)
+                if constant:
+                    x.fill(0)
+                gram = (x @ x.T).astype(float)
+                d = np.diag(gram)
+                dist = np.maximum(d[:, None] + d - 2 * gram, 0.0)
+                np.fill_diagonal(dist, 0.0)
+                kernel = np.exp(-dist / max(dist.mean(), 1e-8))
+                mean = kernel.mean(0)
+                kernel += (mean.mean() - mean)[:, None]
+                kernel -= mean
+                kernel /= max(np.diag(kernel).mean(), 1e-8)
+                np.testing.assert_allclose(
+                    _centered_rbf(x), kernel, rtol=1e-14, atol=1e-15
+                )
+
+    def test_tiled_submatrix(self):
+        x = self.rng.normal(size=(380, 410))
+        rows = self.rng.choice(len(x), 293, replace=False)
+        cols = self.rng.choice(x.shape[1], 307, replace=False)
+        for a in (x, np.asfortranarray(x)):
+            result = _submatrix(a, rows, cols)
+            np.testing.assert_array_equal(result, a[np.ix_(rows, cols)])
+            self.assertFalse(np.shares_memory(result, a))
+
+    def test_two_views_with_few_shared_rows(self):
+        ox = np.zeros((351, 2), bool)
+        ox[::2, 0] = True
+        ox[1::2, 1] = True
+        ox[::30] = True
+        rows = [np.flatnonzero(col) for col in ox.T]
+        rel = np.array([0.3, 0.7])
+        parts = [self.rng.normal(size=(len(r), len(r))) for r in rows]
+        expected = np.zeros((len(ox), len(ox)))
+        for ix, weight, g in zip(rows, rel, parts):
+            expected[np.ix_(ix, ix)] += weight * g
+        scale = np.sqrt(ox @ rel)
+        expected /= scale[:, None]
+        expected /= scale
+        np.testing.assert_allclose(
+            _fuse(rows, parts, ox, rel), expected, rtol=1e-14, atol=1e-15
+        )
 
     def test_alignment(self):
         a = self.rng.normal(size=(131, 12))
