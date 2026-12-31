@@ -1,0 +1,379 @@
+function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
+%NAIL_ENHANCED NAIL extension with supervised initialization and simplex F.
+% [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
+% X{v} contains raw n x d_v rows. True bits in Ox (n x m) and Oy (n x c)
+% identify observed rows and labels. Provide Y as 0/1 or -1/+1.
+% The initialization uses n x n kernel storage. Wide views are compressed
+% by observed-row PCA. Numerical eigensolver choices (signs and degenerate
+% bases) may give slightly different results across MATLAB, Octave, SciPy.
+% Set opts.mode='refined' for centered kernels, signed projection, reliability
+% weighting, masked conditional label estimates and residual offsets (v2).
+% For the original constraints see nail_fit with opts.mode = 'paper'.
+if nargin < 5, opts = struct(); end
+o = options(opts);
+if ~iscell(X) || isempty(X) || ~ismatrix(Y) || isempty(Y) || ~isreal(Y)
+    error('NAIL:Data','Expected a cell of real views and a real label matrix.');
+end
+[n,c] = size(Y);
+m = numel(X);
+if ~isequal(size(Ox),[n,m]) || ~isequal(size(Oy),[n,c]) || ...
+        ~all(Ox(:)==0 | Ox(:)==1) || ~all(Oy(:)==0 | Oy(:)==1)
+    error('NAIL:Mask','Expected binary n x m and n x c masks.');
+end
+Ox = logical(Ox); Oy = logical(Oy);
+if ~all(any(Ox,2)) || ~all(any(Ox,1)) || ~any(Oy(:))
+    error('NAIL:Empty','Require one view per row, data per view and some observed labels.');
+end
+D.idx = find(Oy);
+observed = double(Y(D.idx));
+if ~all(ismember(observed,[-1 0 1]))
+    error('NAIL:Label','Use 0/1 or -1/+1 for observed labels.');
+end
+D.sign = 2*(observed>0)-1;
+y = zeros(n,c); y(D.idx) = observed>0;
+prior = (sum(y,1)+0.5)./(sum(Oy,1)+1);
+if o.refined
+    [D.X,D.rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,o);
+else
+    [D.X,D.rows,K] = prepare(X,Ox,o);
+    rel = ones(1,m)/m;
+end
+k = max(1,floor(o.subRatio*min([cellfun(@(a) size(a,2),D.X) c])));
+if k==1
+    % No contrast exists. Keep the rank-one fallback reproducible.
+    before = rng; cleanup = onCleanup(@() rng(before)); %#ok<NASGU>
+    rng(o.seed,'twister');
+    F = ones(n,1);
+    U = cell(1,m+1);
+    for v = 1:m
+        U{v} = (0.5+rand(1,size(D.X{v},2))).*mean(D.X{v},1);
+    end
+    U{end} = rand(1,c);
+    b = log(prior./(1-prior))/2.7 - U{end};
+else
+    if ~o.refined, warm = warm_scores(K,y,double(Oy),prior,o.ridge); end
+    [F,U,b] = initialize(D,warm,k,o.refined);
+end
+clear K
+D.offset = 0;
+if o.refined
+    p0=0.02+0.96*warm;
+    D.offset=o.residual*(log(p0./(1-p0))/2.7-(F*U{end}+b));
+end
+model.initial = sigmoid(F*U{end}+b+D.offset);
+model.offset = D.offset;
+model.reliability = rel;
+alpha = rel;
+beta = (ones(m+1)-eye(m+1))/sqrt(m);
+trace = zeros(o.maxIter,4);
+step = 1;
+for it = 1:o.maxIter
+    [base,~,~,gF,gU,gb] = objective(D,o,F,U,b,alpha,beta);
+    % Work in the tangent space before applying simplex projection.
+    gF = gF-mean(gF,2);
+    gU{end} = gU{end}-mean(gU{end},1);
+    scale = 0.25*o.lambda*sum(U{end}(:).^2);
+    du = cell(1,m+1);
+    for v = 1:m
+        scale = scale+sqrt(alpha(v))*sum(U{v}(:).^2);
+        du{v} = gU{v}/max(numel(D.rows{v})*k*sqrt(alpha(v)),1);
+    end
+    df = gF/max(0.1,scale);
+    du{end} = gU{end}/max(0.25*o.lambda*n*k,1);
+    db = gb/max(0.25*o.lambda*n,1);
+    accepted = false;
+    ut = cell(1,m+1);
+    for trial = 1:28
+        ft = simplex(F-step*df);
+        bt = b-step*db;
+        slope = sum(gF(:).*(ft(:)-F(:))) + gb*(bt-b)';
+        for v = 1:m+1
+            ut{v} = U{v}-step*du{v};
+            if v<=m, ut{v} = max(ut{v},0); end
+            slope = slope+sum(gU{v}(:).*(ut{v}(:)-U{v}(:)));
+        end
+        [val,J,S] = objective(D,o,ft,ut,bt,alpha,beta);
+        if isfinite(val) && val<=base+1e-4*slope
+            accepted = true;
+            break
+        end
+        step = step/2;
+    end
+    if ~accepted, error('NAIL:LineSearch','No descent step at iteration %d.',it); end
+    F = ft; U = ut; b = bt;
+    [an,bn] = weights(J,S,D,o);
+    if o.refined && ~strcmp(o.variant,'uniform')
+        an=an.*rel; an=an/sum(an);
+    end
+    drift = max([abs(an-alpha) abs(bn(:)'-beta(:)')]);
+    alpha = an; beta = bn;
+    trace(it,:) = [base val step drift];
+    step = min(step*1.3,50);
+    if base-val<=o.tol*max(1,abs(base)) && drift<=sqrt(o.tol), break; end
+end
+% Constant shifts cancel through the bias because each row of F sums to k.
+shift = min(U{end},[],1);
+U{end} = U{end}-shift;
+b = b+k*shift;
+P = sigmoid(F*U{end}+b+D.offset);
+model.F = F; model.U = U; model.b = b; model.alpha = alpha; model.beta = beta;
+model.iterations = it; model.trace = trace(1:it,:); model.loss = trace(1:it,2);
+model.options = o; model.residuals = J; model.HSIC = S;
+end
+
+function [views,rows,K] = prepare(X,Ox,o)
+[n,m] = size(Ox);
+views = cell(1,m); rows = cell(1,m); K = zeros(n);
+for v = 1:m
+    if ~isreal(X{v}) || ~ismatrix(X{v}) || size(X{v},1)~=n || isempty(X{v})
+        error('NAIL:View','Invalid shape or type for view %d.',v);
+    end
+    idx = find(Ox(:,v));
+    rows{v} = idx;
+    A = double(X{v}(idx,:));
+    if ~all(isfinite(A(:))), error('NAIL:View','Nonfinite observed features.'); end
+    wide = size(A,2)>128;
+    if wide
+        if min(A(:))>=0
+            A = sqrt(A./max(sum(A,2),1e-12));
+        end
+        A = A-mean(A,1);
+    else
+        A = max(-4,min(4,standardize(A)));
+    end
+    G = A*A';
+    d = diag(G);
+    dist = max(d+d'-2*G,0);
+    K(idx,idx) = K(idx,idx)+exp(-dist/max(median(dist(:)),1e-9));
+    if wide
+        h = min([size(A),o.maxDim]);
+        [V,L] = eig(G);
+        [e,ix] = sort(diag(L),'ascend');
+        A = V(:,ix(end-h+1:end)).*sqrt(max(e(end-h+1:end)',0));
+    end
+    views{v} = 0.5+max(-3,min(3,standardize(A)))/6;
+end
+scale = sqrt(sum(Ox,2));
+K = K./(scale*scale');
+end
+
+function Z = standardize(A)
+Z = (A-mean(A,1))./max(std(A,1,1),1e-8);
+end
+
+function P = warm_scores(K,y,known,prior,ridge)
+% Only observed entries contribute to regression and label co-occurrence.
+[n,c] = size(y);
+residual = (y-prior).*known;
+if c<=16
+    P = zeros(n,c);
+    for j = 1:c
+        idx = find(known(:,j));
+        if isempty(idx), continue; end
+        A = K(idx,idx)+ridge*eye(numel(idx));
+        P(:,j) = K(:,idx)*(A\residual(idx,j));
+    end
+else
+    idx = find(any(known,2));
+    A = K(idx,idx)+ridge*eye(numel(idx));
+    P = K(:,idx)*(A\residual(idx,:));
+    P = P.*(numel(idx)./max(sum(known,1),1));
+end
+P = P+prior;
+joint = y'*y;
+present = y'*known;
+counts = known'*known;
+delta = (joint+6*prior)./(present+6)-(present'-joint+6*prior)./(counts-present+6);
+delta(1:c+1:end) = 0;
+P = P + (((y-P).*known)*delta)./(1+0.25*abs(known*abs(delta)));
+P = max(0.0001,min(0.9999,P));
+end
+
+function [F,U,b] = initialize(D,warm,k,canonical)
+% Embed the leading k-1 logit contrasts in a Helmert basis.
+p = 0.02+0.96*warm;
+Z = log(p./(1-p))/2.7;
+b = mean(Z,1);
+Z = Z-b;
+[V,L] = eig(Z'*Z);
+[~,ix] = sort(diag(L),'ascend');
+V = V(:,ix(end-k+2:end));
+if canonical
+    [~,piv]=max(abs(V),[],1);
+    idx=sub2ind(size(V),piv,1:k-1);
+    V=V.*(1-2*(V(idx)<0));
+end
+H = zeros(k,k-1);
+for j = 1:k-1
+    H(1:j,j) = 1/sqrt(j*(j+1));
+    H(j+1,j) = -j/sqrt(j*(j+1));
+end
+basis = H*V';
+raw = Z*basis';
+% Linear interpolation at probability .999, matching numpy.quantile.
+sorted = sort(-raw(:));
+r = 1+0.999*(numel(sorted)-1);
+scale = sorted(floor(r))+(r-floor(r))*(sorted(ceil(r))-sorted(floor(r)));
+scale = max(scale,1e-4);
+F = simplex(1+raw/scale);
+m = numel(D.X); U = cell(1,m+1);
+for v = 1:m
+    f = F(D.rows{v},:);
+    A = D.X{v};
+    penalty = size(f,1)*0.08;
+    U{v} = max((f'*f+penalty*eye(k))\(f'*A+penalty*mean(A,1)/k),0);
+end
+U{end} = basis*scale;
+end
+
+function F = simplex(A)
+k = size(A,2);
+tau = max((cumsum(sort(A,2,'descend'),2)-k)./(1:k),[],2);
+F = max(A-tau,0);
+end
+
+function P = sigmoid(z)
+P = 0.5+0.5*tanh(z/2);
+end
+
+function [value,J,S,gF,gU,gb] = objective(D,o,F,U,b,alpha,beta)
+grad = nargout>3;
+m = numel(D.X);
+J = zeros(1,m);
+if grad, gF = zeros(size(F)); gU = cell(1,m+1); end
+for v = 1:m
+    rows = D.rows{v};
+    A = F(rows,:);
+    R = A*U{v}-D.X{v};
+    sq = sum(R.^2,2);
+    if o.squared
+        J(v) = sum(sq);
+        if grad, T = (2*sqrt(alpha(v)))*R; end
+    else
+        norms = sqrt(sq+1e-16);
+        J(v) = sum(norms);
+        if grad, T = R.*(sqrt(alpha(v))./norms); end
+    end
+    if grad
+        gF(rows,:) = gF(rows,:) + T*U{v}';
+        gU{v} = A'*T;
+    end
+end
+logits = F*U{end}+b+D.offset;
+scores = logits(D.idx);
+if o.squared
+    p = sigmoid(scores);
+    err = p-(D.sign>0);
+    label = o.lambda*sum(err.^2);
+    if grad, dz = (2*o.lambda)*err.*p.*(1-p); end
+else
+    gamma = 2*~strcmp(o.variant,'bce');
+    margin = D.sign.*scores;
+    logq = min(margin,0)-log1p(exp(-abs(margin)));
+    r = -expm1(logq);
+    w = (0.5*o.lambda)*r.^gamma;
+    label = -sum(w.*logq);
+    if grad, dz = w.*D.sign.*(gamma*exp(logq).*logq-r); end
+end
+value = sqrt(alpha)*J'+label;
+if grad
+    g = zeros(size(logits)); g(D.idx) = dz;
+    gF = gF+g*U{end}';
+    gU{end} = F'*g;
+    gb = sum(g,1);
+end
+S = zeros(m+1);
+if o.mu==0 || strcmp(o.variant,'no_hsic') || size(F,2)==1, return; end
+% One centered k x k Gram matrix per head. Pairwise Frobenius products
+% avoid a k x k matrix multiply per ordered pair. No n x n sample Grams.
+k = size(F,2);
+C = zeros(k*k,m+1);
+kernels = cell(1,m+1);
+for v = 1:m+1
+    K = U{v}*U{v}';
+    if o.rbf
+        h = diag(K);
+        K = exp(-max(h+h'-2*K,0)/(2*o.sigma^2));
+        kernels{v} = K;
+    end
+    z = mean(K,1);
+    K = K-z-z'+mean(z);
+    C(:,v) = K(:);
+end
+scale = (k-1)^2;
+S = (C'*C)/scale;
+S(1:m+2:end) = 0;
+value = value + o.mu*sum(beta(:).*S(:));
+if grad
+    B = (o.mu/scale)*C*(beta+beta');
+    for v = 1:m+1
+        T = reshape(B(:,v),k,k);
+        if o.rbf
+            T = kernels{v}.*T;
+            H = (2/o.sigma^2)*(T*U{v} - sum(T,2).*U{v});
+        else
+            H = 2*T*U{v};
+        end
+        gU{v} = gU{v}+H;
+    end
+end
+end
+
+function [a,beta] = weights(J,S,D,o)
+m = numel(J);
+if strcmp(o.variant,'uniform')
+    a = ones(1,m)/m; beta = (ones(m+1)-eye(m+1))/sqrt(m);
+    return;
+end
+if o.squared
+    denom = cellfun(@numel,D.X);
+else
+    denom = cellfun(@(x) size(x,1)*sqrt(size(x,2)),D.X);
+end
+a = max(J./denom,1e-7).^(-2);
+a = a/sum(a);
+S = max(S,0);
+norms = sqrt(sum(S.^2,2));
+bad = norms<=1e-14;
+if any(bad)
+    uniform = (ones(m+1)-eye(m+1))/sqrt(m);
+    S(bad,:) = uniform(bad,:);
+    norms(bad) = 1;
+end
+beta = S./norms;
+end
+
+function o = options(opts)
+o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
+           'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
+if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
+o.refined = isfield(opts,'mode') && strcmpi(opts.mode,'refined');
+if isfield(opts,'mode') && ~o.refined && ~strcmpi(opts.mode,'enhanced')
+    error('NAIL:Options','Use enhanced or refined with nail_enhanced.');
+end
+o.residual = 1;
+if o.refined
+    o.mu=100; o.maxIter=6; o.ridge=8;
+end
+fields = fieldnames(o);
+for j = 1:numel(fields)
+    name = fields{j};
+    if isfield(opts,name), o.(name) = opts.(name); end
+end
+for name = {'lambda','mu','tol'}
+    validateattributes(o.(name{1}),{'numeric'},{'scalar','real','finite','nonnegative'});
+end
+validateattributes(o.sigma,{'numeric'},{'scalar','real','finite','positive'});
+validateattributes(o.subRatio,{'numeric'},{'scalar','real','finite','positive','<=',1});
+validateattributes(o.maxIter,{'numeric'},{'scalar','positive','finite','integer'});
+validateattributes(o.seed,{'numeric'},{'scalar','nonnegative','finite','integer','<=',2^32-1});
+validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'});
+validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
+validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
+if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ...
+        ~any(strcmp(o.variant,{'full','no_hsic','squared','uniform','bce'}))
+    error('NAIL:Options','Invalid kernel or ablation variant.');
+end
+o.rbf = strcmpi(o.kernel,'gaussian');
+o.squared = strcmp(o.variant,'squared');
+end
