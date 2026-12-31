@@ -16,11 +16,11 @@ import nail
 from nail.data import SIZES, load, split
 
 
-def v2_module(path):
+def release_module(path):
     source = path.resolve() / "nail" / "__init__.py"
     if source == Path(nail.__file__).resolve() or not source.is_file():
-        raise ValueError("Pass a separate v2 checkout containing nail/__init__.py")
-    spec = spec_from_file_location("nail_v2", source)
+        raise ValueError("Pass a separate trusted checkout containing nail/__init__.py")
+    spec = spec_from_file_location("nail_release", source)
     mod = module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -45,7 +45,7 @@ def main():
         "--check", action="store_true", help="Check saved scores after timing"
     )
     args = cli.parse_args()
-    old = v2_module(args.v2)
+    old = release_module(args.v2)
     args.root.mkdir(parents=True, exist_ok=True)
     with threadpool_limits(limits=1):
         for name in args.data:

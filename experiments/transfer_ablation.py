@@ -2,67 +2,106 @@
 
 import argparse
 import sys
+from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
+from statistics import mean
 
 from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from transfer import score, write
-
-from nail import fit_refined, fit_transfer, optimize, refined_options, transfer_options
+from experiments.evidence import write
+from experiments.transfer import FIELDS, score
+from nail import fit_refined, optimize, refined_options, transfer_options
 from nail.data import SIZES, load, split
-from nail.refine import prepare_views
+from nail.refine import prepare_blocks
 from nail.transfer import transfer_start
 
 
-def cases(t, seed, name, noisy):
+def cases(t, seed, name, noisy, evidence=False):
     nonempty = name == "pascal07"
     noise = 10000 + seed if noisy else None
     weak = t.weak
     opt = transfer_options(seed=seed)
-    if noisy:
+    if noisy and not evidence:
         yield (
             "v2",
             fit_refined(
                 t.raw, weak, t.ox, refined_options(seed=seed), noise=noise
             ).scores(),
         )
-    prep, rel = prepare_views(t.raw, t.ox, weak, sharpen=True, noise=noise)
-    warm = transfer_start(prep, weak, opt.ridge, nonempty=nonempty)
+    blocks = prepare_blocks(t.raw, t.ox, noise=noise)
+    prep, rel = blocks.combine(weak, sharpen=True)
+    warm = transfer_start(prep, weak, opt.ridge, nonempty=nonempty, evidence=evidence)
 
     def fit(o, start=warm):
         return optimize(
             prep, weak, o, start, reliability=rel, residual=1.0, canonical=True
         ).scores()
 
+    if noisy and evidence:
+        yield "v3", fit(opt, transfer_start(prep, weak, opt.ridge, nonempty=nonempty))
     for variant in ("full", "squared", "no_hsic", "bce"):
         yield variant, fit(replace(opt, variant=variant))
     yield (
         "no_propagation",
         fit(
             opt,
-            transfer_start(prep, weak, opt.ridge, nonempty=nonempty, propagate=False),
+            transfer_start(
+                prep,
+                weak,
+                opt.ridge,
+                nonempty=nonempty,
+                propagate=False,
+                evidence=evidence,
+            ),
         ),
     )
-    yield (
-        "uniform",
-        fit_transfer(
-            t.raw,
-            weak,
-            t.ox,
-            replace(opt, variant="uniform"),
-            nonempty=nonempty,
-            noise=noise,
-        ).scores(),
+    # Recompute the fused kernel and the warm scores with uniform weights.
+    flat, weights = blocks.combine(weak, adaptive=False)
+    start = transfer_start(flat, weak, opt.ridge, nonempty=nonempty, evidence=evidence)
+    uniform = optimize(
+        flat,
+        weak,
+        replace(opt, variant="uniform"),
+        start,
+        reliability=weights,
+        residual=1.0,
+        canonical=True,
     )
+    yield "uniform", uniform.scores()
+
+
+def summary(rows):
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["dataset"], r["noise"], r["task"], r["variant"]].append(r)
+    result = []
+    for (dataset, noise, task, variant), items in sorted(groups.items()):
+        if [r["seed"] for r in items] != list(range(1, 11)):
+            raise ValueError("Incomplete ablation")
+        result.append(
+            dict(
+                dataset=dataset,
+                noise=noise,
+                task=task,
+                variant=variant,
+                n=len(items),
+                **{key: mean(r[key] for r in items) for key in FIELDS},
+            )
+        )
+    return result
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--data", nargs="+", choices=list(SIZES), default=list(SIZES))
-    cli.add_argument("--out", type=Path, default=Path("runs/transfer"))
+    cli.add_argument("--out", type=Path)
+    cli.add_argument("--evidence", action="store_true", help="Run v4 ablations")
     args = cli.parse_args()
+    if args.out is None:
+        args.out = Path("runs/evidence" if args.evidence else "runs/transfer")
+    all_rows = []
     args.out.mkdir(parents=True, exist_ok=True)
     for name in args.data:
         data = load(name)
@@ -72,7 +111,7 @@ def main():
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
             for noisy in [False, True] if name == "emotions" else [False]:
-                for label, p in cases(t, seed, name, noisy):
+                for label, p in cases(t, seed, name, noisy, args.evidence):
                     for task, mask in [("hidden", t.hidden), ("holdout", t.holdout)]:
                         results.append(
                             dict(
@@ -86,6 +125,9 @@ def main():
                         )
             print(name, seed, flush=True)
         write(args.out / f"ablate_{name}.csv", results)
+        all_rows.extend(results)
+    if args.evidence:
+        write(args.out / "evidence_ablation.csv", summary(all_rows))
 
 
 if __name__ == "__main__":

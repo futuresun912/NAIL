@@ -1,4 +1,4 @@
-"""Compare Python and GNU Octave on identical masked rows for v2 or v3."""
+"""Compare Python and GNU Octave on identical masked rows for v2, v3 or v4."""
 
 import argparse
 import os
@@ -30,7 +30,8 @@ end
 """
 
 
-def check(name, octave, transfer=False):
+def check(name, octave, transfer=False, evidence=False):
+    transfer = transfer or evidence
     image = name in ("pascal07", "corel5k")
     nonempty = transfer and name == "pascal07"
     trial = split(load(name), seed=1, limit=2000 if image else None)
@@ -42,7 +43,9 @@ def check(name, octave, transfer=False):
         trial.raw[v] = masked
     env = dict(os.environ)
     env["NAIL_NATIVE_DIR"] = str(Path(nail.__file__).resolve().parents[1] / "matlab")
-    env["NAIL_MODE"] = "transfer" if transfer else "refined"
+    env["NAIL_MODE"] = (
+        "evidence" if evidence else ("transfer" if transfer else "refined")
+    )
     env["NAIL_NONEMPTY"] = str(int(nonempty))
     env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with TemporaryDirectory() as tmp:
@@ -55,7 +58,12 @@ def check(name, octave, transfer=False):
             if transfer:
                 cfg = transfer_options(kernel=kernel, seed=1)
                 model = fit_transfer(
-                    trial.raw, trial.weak, trial.ox, cfg, nonempty=nonempty
+                    trial.raw,
+                    trial.weak,
+                    trial.ox,
+                    cfg,
+                    nonempty=nonempty,
+                    evidence=evidence,
                 )
             else:
                 cfg = refined_options(kernel=kernel, seed=1)
@@ -88,7 +96,11 @@ def check(name, octave, transfer=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--octave", default="octave-cli")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--evidence", action="store_true", help="Compare v4 instead of v2"
+    )
+    modes.add_argument(
         "--transfer", action="store_true", help="Compare v3 instead of v2"
     )
     parser.add_argument(
@@ -103,4 +115,4 @@ if __name__ == "__main__":
     )
     with threadpool_limits(limits=1):
         for name in args.data:
-            check(name, octave, args.transfer)
+            check(name, octave, args.transfer, args.evidence)
