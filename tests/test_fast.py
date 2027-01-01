@@ -12,6 +12,7 @@ from nail.refine import (
     _submatrix,
     assoc,
     association_map,
+    estimates,
 )
 from nail.start import read_labels
 
@@ -108,6 +109,29 @@ class KernelTests(unittest.TestCase):
             self.assertTrue(a.flags.c_contiguous and a.flags.writeable)
             self.assertFalse(np.shares_memory(a, source))
             np.testing.assert_array_equal(a, source[ix])
+
+    def test_observed_counts_matches_dense(self):
+        for n, c in [(96, 32), (96, 33), (1550, 260)]:
+            weak = self.rng.choice([-1.0, 1.0, np.nan], size=(n, c))
+            weak[::4] = np.nan
+            weak[:, -1] = np.nan
+            weak[:, 0] = np.where(np.isnan(weak[:, 0]), np.nan, 0.0)
+            weak.setflags(write=False)
+            y = (weak > 0).astype(float)
+            m = np.isfinite(weak).astype(float)
+            prior = (y.sum(0) + 0.5) / (m.sum(0) + 1.0)
+            expected = y, m, prior, y.T @ y, y.T @ m, m.T @ m
+            for result, ref in zip(estimates(weak), expected):
+                self.assertEqual(result.dtype, np.float64)
+                np.testing.assert_array_equal(result, ref)
+
+    def test_invalid_observations(self):
+        for invalid in (np.inf, -np.inf, 0.5, 2.0, -2.0):
+            with self.assertRaises(ValueError):
+                read_labels(np.array([[1.0, np.nan, invalid]]))
+        for invalid in (np.full((2, 33), np.nan), np.ones(5), np.empty((2, 0))):
+            with self.assertRaises(ValueError):
+                estimates(invalid)
 
     def test_reused_association(self):
         weak = self.rng.choice([0.0, 1.0, np.nan], size=(97, 41))
