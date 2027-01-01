@@ -11,7 +11,8 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % opts.mode='evidence' adjusts the conditional correction up to 16 labels,
 % and uses observed label likelihoods and a diagonal kernel correction
 % for larger label spaces. Mode 'joint' uses the same initialization.
-% In all three modes opts.nonempty defaults to false.
+% Mode 'balanced' uses the observed label fractions to adjust both
+% estimates above 32 labels. In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
 if ~isscalar(opts) || ~isstruct(opts)
@@ -37,7 +38,7 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.evidence=isfield(opts,'mode') && any(strcmpi(opts.mode,{'evidence','joint'}));
+opts.evidence=isfield(opts,'mode') && any(strcmpi(opts.mode,{'evidence','joint','balanced'}));
 opts.transfer=opts.evidence || (isfield(opts,'mode') && strcmpi(opts.mode,'transfer'));
 if ~isfield(opts,'ridge')
     if opts.transfer, opts.ridge=4; else, opts.ridge=8; end
@@ -105,10 +106,21 @@ if c<=16
     if o.evidence, correction=1.1*correction; end
     warm=prior+1.5*f+correction;
 elseif o.evidence
-    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,y,known,prior,joint,present);
+    balanced=c>32 && strcmpi(o.mode,'balanced');
+    coverage=1;
+    if balanced
+        visible=mean(known,2);
+        coverage=mean(visible(seen));
+    end
+    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,y,known,prior,joint,present,coverage);
     if c>32
-        linear=prior+2*f+estimate((y-prior-f).*known);
-        warm=0.5*(warm+min(1,max(0,linear)));
+        linear=min(1,max(0,prior+2*f+estimate((y-prior-f).*known)));
+        if balanced
+            % Use evidence to limit downward corrections. Only highly
+            % observed rows receive the additional prior contribution.
+            linear=max(linear,0.5*warm+max(visible-0.5,0).*prior);
+        end
+        warm=0.5*(warm+linear);
     end
 else
     warm=prior+2*f+estimate((y-prior-f).*known);
@@ -129,14 +141,14 @@ if o.nonempty
 end
 end
 
-function warm=evidence_scores(d,ridge,f,rhs,seen,y,known,prior,joint,present)
+function warm=evidence_scores(d,ridge,f,rhs,seen,y,known,prior,joint,present,coverage)
 % Use each target's co-occurrence counts with visible positive and
 % negative labels. The diagonal contributes zero log evidence.
 c=size(y,2);
 if c<=32
     shrink=5; offset=0.03; center=1;
 else
-    shrink=4; offset=0.01; center=0.5;
+    shrink=4; offset=0.01*coverage^2; center=0.5;
 end
 co=(joint+shrink*prior)./(present+shrink);
 co(1:c+1:end)=prior;
