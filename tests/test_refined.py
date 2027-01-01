@@ -54,6 +54,23 @@ class RefinedTests(unittest.TestCase):
                 feature_residual(prep, w)[0], f, atol=1e-12, rtol=1e-11
             )
 
+    def test_compact_schur(self):
+        for overlap in (0, 1, 4, 30):
+            ox = np.zeros((61, 2), bool)
+            ox[:30, 0] = True
+            ox[30 - overlap :, 1] = True
+            w = self.y.copy()
+            w[::6] = np.nan
+            w[29] = np.nan
+            w[1::3, 0] = np.nan
+            old, _ = prepare_views(self.x, ox, w)
+            new, _ = prepare_views(self.x, ox, w, _compact=True)
+            self.assertEqual(isinstance(new.similarity, np.ndarray), overlap == 30)
+            for soft in (None, self.y):
+                a = feature_residual(old, w, imputed=soft)[0]
+                b = feature_residual(new, w, imputed=soft)[0]
+                np.testing.assert_array_equal(a, b)
+
     def test_batched_conditioning(self):
         w = self.t.weak
         y, obs, pr = read_labels(w)
