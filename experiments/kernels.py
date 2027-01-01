@@ -1,4 +1,4 @@
-"""Time independent and shared v5 fits for both HSIC kernels on identical data."""
+"""Time independent and shared v5 or v6 fits for both HSIC kernels."""
 
 import argparse
 import sys
@@ -11,13 +11,13 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.evidence import write
+from experiments.evidence import method_name, write
 from nail import fit_transfer, transfer_options
 from nail.data import SIZES, load, split
 
 
-def compare(t, name, seed):
-    options = transfer_options(seed=seed, joint=True)
+def compare(t, name, seed, balanced=False):
+    options = transfer_options(seed=seed, joint=True, balanced=balanced)
     inputs = t.raw, t.weak, t.ox
     kw = {"nonempty": name == "pascal07"}
     row = {"dataset": name, "seed": seed}
@@ -45,7 +45,7 @@ def compare(t, name, seed):
     return row
 
 
-def run(root):
+def run(root, balanced=False):
     root.mkdir(parents=True, exist_ok=True)
     trials = []
     summary = []
@@ -56,7 +56,7 @@ def run(root):
             t = split(
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
-            rows.append(compare(t, name, seed))
+            rows.append(compare(t, name, seed, balanced))
             print(name, seed, flush=True)
         trials.extend(rows)
         result = {"dataset": name, "n": len(rows)}
@@ -66,11 +66,15 @@ def run(root):
                 result[key] = reduce_values(r[key] for r in rows)
         summary.append(result)
     write(root / "kernel_trials.csv", trials)
-    write(root / "joint_kernels.csv", summary)
+    mode = method_name(joint=True, balanced=balanced)
+    write(root / f"{mode}_kernels.csv", summary)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--out", type=Path, default=Path("runs/joint"))
+    cli.add_argument("--out", type=Path)
+    cli.add_argument("--balanced", action="store_true", help="Time v6 instead of v5")
+    args = cli.parse_args()
+    mode = method_name(joint=True, balanced=args.balanced)
     with threadpool_limits(limits=1):
-        run(cli.parse_args().out)
+        run(args.out or Path("runs") / mode, args.balanced)

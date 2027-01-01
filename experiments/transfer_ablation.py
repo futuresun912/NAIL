@@ -10,7 +10,7 @@ from statistics import mean
 from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.evidence import write
+from experiments.evidence import method_name, write
 from experiments.transfer import FIELDS, score
 from nail import fit_refined, optimize, refined_options, transfer_options
 from nail.data import SIZES, load, split
@@ -18,12 +18,12 @@ from nail.refine import prepare_blocks
 from nail.transfer import transfer_start
 
 
-def cases(t, seed, name, noisy, evidence=False, joint=False):
-    evidence = evidence or joint
+def cases(t, seed, name, noisy, evidence=False, joint=False, balanced=False):
+    evidence = evidence or joint or balanced
     nonempty = name == "pascal07"
     noise = 10000 + seed if noisy else None
     weak = t.weak
-    opt = transfer_options(seed=seed, joint=joint)
+    opt = transfer_options(seed=seed, joint=joint or balanced, balanced=balanced)
     if noisy and not evidence:
         yield (
             "v2",
@@ -33,36 +33,32 @@ def cases(t, seed, name, noisy, evidence=False, joint=False):
         )
     blocks = prepare_blocks(t.raw, t.ox, noise=noise)
     prep, rel = blocks.combine(weak, sharpen=True)
-    warm = transfer_start(prep, weak, opt.ridge, nonempty=nonempty, evidence=evidence)
+    init = {"nonempty": nonempty, "evidence": evidence, "balanced": balanced}
+    warm = transfer_start(prep, weak, opt.ridge, **init)
 
     def fit(o, start=warm):
         return optimize(
             prep, weak, o, start, reliability=rel, residual=1.0, canonical=True
         ).scores()
 
-    if noisy and joint:
+    if noisy and balanced:
+        # Rebuild the control with v5's own initialization on identical noise.
+        old = transfer_options(seed=seed, joint=True)
+        old_warm = transfer_start(
+            prep, weak, old.ridge, nonempty=nonempty, evidence=True
+        )
+        yield "v5", fit(old, old_warm)
+    elif noisy and joint:
         yield "v4", fit(replace(opt, joint=False))
     elif noisy and evidence:
         yield "v3", fit(opt, transfer_start(prep, weak, opt.ridge, nonempty=nonempty))
     for variant in ("full", "squared", "no_hsic", "bce"):
         yield variant, fit(replace(opt, variant=variant))
-    yield (
-        "no_propagation",
-        fit(
-            opt,
-            transfer_start(
-                prep,
-                weak,
-                opt.ridge,
-                nonempty=nonempty,
-                propagate=False,
-                evidence=evidence,
-            ),
-        ),
-    )
+    direct = transfer_start(prep, weak, opt.ridge, propagate=False, **init)
+    yield "no_propagation", fit(opt, direct)
     # Recompute the fused kernel and the warm scores with uniform weights.
     flat, weights = blocks.combine(weak, adaptive=False)
-    start = transfer_start(flat, weak, opt.ridge, nonempty=nonempty, evidence=evidence)
+    start = transfer_start(flat, weak, opt.ridge, **init)
     uniform = optimize(
         flat,
         weak,
@@ -103,8 +99,13 @@ def main():
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--evidence", action="store_true", help="Run v4 ablations")
     modes.add_argument("--joint", action="store_true", help="Run v5 ablations")
+    modes.add_argument("--balanced", action="store_true", help="Run v6 ablations")
     args = cli.parse_args()
-    mode = "joint" if args.joint else ("evidence" if args.evidence else "transfer")
+    mode = (
+        method_name(args.joint, args.balanced)
+        if args.evidence or args.joint or args.balanced
+        else "transfer"
+    )
     if args.out is None:
         args.out = Path("runs") / mode
     all_rows = []
@@ -117,7 +118,9 @@ def main():
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
             for noisy in [False, True] if name == "emotions" else [False]:
-                for label, p in cases(t, seed, name, noisy, args.evidence, args.joint):
+                for label, p in cases(
+                    t, seed, name, noisy, args.evidence, args.joint, args.balanced
+                ):
                     for task, mask in [("hidden", t.hidden), ("holdout", t.holdout)]:
                         results.append(
                             dict(
@@ -132,7 +135,7 @@ def main():
             print(name, seed, flush=True)
         write(args.out / f"ablate_{name}.csv", results)
         all_rows.extend(results)
-    if args.evidence or args.joint:
+    if mode != "transfer":
         write(args.out / f"{mode}_ablation.csv", summary(all_rows))
 
 

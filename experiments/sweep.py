@@ -1,6 +1,6 @@
 """Corel5k linear-HSIC ablations at five levels of label missingness.
 
-Use --evidence for v4 or --joint for v5. Each reports the mean and
+Use --evidence for v4, --joint for v5 or --balanced for v6. Each reports the mean and
 sample deviation. Deltas and strict wins compare full against that variant.
 """
 
@@ -15,6 +15,7 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from experiments.evidence import method_name
 from experiments.transfer import FIELDS, score
 from nail.data import load, split
 from nail.metrics import metrics
@@ -27,8 +28,17 @@ VARIANTS = ("full", "squared", "no_hsic", "bce", "uniform")
 CONTROLS = ("v4", "no_bias_scaling", "no_head_scaling")
 
 
-def variants(joint):
-    # Compute the nonadaptive kernel last. Other methods share one start.
+def variants(joint, balanced=False):
+    # Compute the nonadaptive kernel last.
+    if balanced:
+        return (
+            *VARIANTS[:-1],
+            "uncapped",
+            "squared_uncapped",
+            "v5",
+            "v5_squared",
+            "uniform",
+        )
     return (*VARIANTS[:-1], *CONTROLS, "uniform") if joint else VARIANTS
 
 
@@ -51,22 +61,37 @@ def evaluate(t, seed):
         yield dict(seed=seed, variant=variant, **metrics(t.y, p, t.hidden))
 
 
-def evaluate_evidence(t, seed, blocks, joint=False):
+def evaluate_evidence(t, seed, blocks, joint=False, balanced=False):
     weak, mask = t.weak, t.hidden
-    for variant in variants(joint):
+    controls = {
+        "v4": "full",
+        "v5": "full",
+        "v5_squared": "squared",
+        "uncapped": "full",
+        "squared_uncapped": "squared",
+    }
+    for variant in variants(joint, balanced):
         cfg = transfer_options(
             seed=seed,
             kernel="linear",
-            variant="full" if variant == "v4" else variant,
-            joint=joint and variant != "v4",
+            variant=controls.get(variant, variant),
+            joint=(joint or balanced) and variant != "v4",
+            balanced=balanced and variant not in controls,
         )
-        # All adaptive variants share the same kernel and initialization.
-        # Uniform changes both, so refit it on the same visible labels.
+        # Refit the uniform kernel. Only the two old-release controls need a
+        # second warm start from the adaptive kernel. Both use the v5 solver.
         if variant in ("full", "uniform"):
             prep, rel = blocks.combine(
                 weak, adaptive=variant != "uniform", sharpen=True
             )
-            warm = transfer_start(prep, weak, cfg.ridge, evidence=True)
+        if variant in ("full", "uniform", "v5"):
+            warm = transfer_start(
+                prep,
+                weak,
+                cfg.ridge,
+                evidence=True,
+                balanced=balanced and variant != "v5",
+            )
         model = optimize(
             prep, weak, cfg, warm, reliability=rel, residual=1.0, canonical=True
         )
@@ -75,7 +100,7 @@ def evaluate_evidence(t, seed, blocks, joint=False):
             or (model.trace[:, 1] > model.trace[:, 0] + 1.0e-10).any()
         ):
             raise ValueError("Failed descent check")
-        if variant == "full":
+        if variant in ("full", "v5"):
             initial = model.initial
         elif variant != "uniform":
             np.testing.assert_array_equal(model.initial, initial)
@@ -84,9 +109,9 @@ def evaluate_evidence(t, seed, blocks, joint=False):
             yield dict(seed=seed, variant="start", **score(t, model.initial, mask))
 
 
-def summarize(rows, seeds, joint=False):
+def summarize(rows, seeds, joint=False, balanced=False):
     by_key = {(r["missing_pct"], r["variant"], r["seed"]): r for r in rows}
-    methods = (*variants(joint), "start")
+    methods = (*variants(joint, balanced), "start")
     expected = {(r, v, s) for r in RATES for v in methods for s in seeds}
     if len(by_key) != len(rows) or set(by_key) != expected:
         raise ValueError("Incomplete or duplicated sweep")
@@ -125,19 +150,19 @@ def main():
     modes.add_argument(
         "--joint", action="store_true", help="Run the v5 sweep and scaling controls"
     )
+    modes.add_argument(
+        "--balanced",
+        action="store_true",
+        help="Run v6 with both capped and uncapped controls",
+    )
     modes.add_argument("--evidence", action="store_true", help="Run the v4 sweep")
     args = cli.parse_args()
-    extended = args.evidence or args.joint
+    extended = args.evidence or args.joint or args.balanced
+    mode = method_name(args.joint, args.balanced)
     if extended and len(set(args.seeds)) != len(args.seeds):
         cli.error("Use distinct seeds for paired comparisons")
     if args.out is None:
-        args.out = Path(
-            "runs/joint/sweep"
-            if args.joint
-            else "runs/evidence/sweep"
-            if args.evidence
-            else "runs/sweep"
-        )
+        args.out = Path("runs") / mode / "sweep" if extended else Path("runs/sweep")
     args.out.mkdir(parents=True, exist_ok=True)
     data = load("corel5k")
     # Later splits need the same view count but no descriptor copies.
@@ -161,7 +186,7 @@ def main():
                     np.testing.assert_array_equal(t.ids, ids)
                     np.testing.assert_array_equal(t.ox, ox)
                     np.testing.assert_array_equal(t.train, train)
-                runs = evaluate_evidence(t, seed, blocks, args.joint)
+                runs = evaluate_evidence(t, seed, blocks, args.joint, args.balanced)
             else:
                 runs = evaluate(t, seed)
             results.extend(dict(missing_pct=rate, **r) for r in runs)
@@ -175,8 +200,8 @@ def main():
             trials.extend(results)
     if extended:
         write(
-            args.out / ("joint_sweep.csv" if args.joint else "evidence_sweep.csv"),
-            summarize(trials, args.seeds, args.joint),
+            args.out / f"{mode}_sweep.csv",
+            summarize(trials, args.seeds, args.joint, args.balanced),
         )
 
 

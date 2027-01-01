@@ -9,7 +9,7 @@ from statistics import mean
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.evidence import MASKS, defaults, write
+from experiments.evidence import MASKS, defaults, method_name, versions, write
 from nail.data import load, split
 
 
@@ -49,18 +49,19 @@ def by_support(weak, y, scores, mask):
         }
 
 
-def run(root):
+def run(root, balanced=False):
     xs, y = load("corel5k")
     data = [x[:, :0] for x in xs], y
     del xs
     rows = []
     groups = defaultdict(list)
-    for seed in defaults(True):
+    models = ("start", *versions(joint=True, balanced=balanced))
+    for seed in defaults(joint=True, balanced=balanced):
         t = split(data, seed, limit=2000)
         with np.load(root / f"corel5k_{seed:03}.npz") as z:
             for key in MASKS:
                 np.testing.assert_array_equal(z[key], getattr(t, key))
-            for model in ("start", "v4", "v5"):
+            for model in models:
                 scores = z[model]
                 if not np.isfinite(scores).all() or scores.shape != t.y.shape:
                     raise ValueError("Invalid scores")
@@ -75,10 +76,14 @@ def run(root):
             dict(task=task, support=support, model=model, n=len(items), **values)
         )
     write(root / "frequency_trials.csv", rows)
-    write(root / "joint_frequency.csv", summary)
+    mode = method_name(joint=True, balanced=balanced)
+    write(root / f"{mode}_frequency.csv", summary)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--root", type=Path, default=Path("runs/joint"))
-    run(cli.parse_args().root)
+    cli.add_argument("--root", type=Path)
+    cli.add_argument("--balanced", action="store_true", help="Compare v6 with v5")
+    args = cli.parse_args()
+    mode = method_name(joint=True, balanced=args.balanced)
+    run(args.root or Path("runs") / mode, args.balanced)

@@ -1,4 +1,4 @@
-"""Compare Python and GNU Octave on identical masked rows for v2 through v5."""
+"""Compare Python and GNU Octave on identical masked rows for v2 through v6."""
 
 import argparse
 import os
@@ -13,6 +13,7 @@ from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import nail
+from experiments.evidence import method_name
 from nail import fit_refined, fit_transfer, refined_options, transfer_options
 from nail.data import SIZES, load, split
 
@@ -30,8 +31,8 @@ end
 """
 
 
-def check(name, octave, transfer=False, evidence=False, joint=False):
-    evidence = evidence or joint
+def check(name, octave, transfer=False, evidence=False, joint=False, balanced=False):
+    evidence = evidence or joint or balanced
     transfer = transfer or evidence
     image = name in ("pascal07", "corel5k")
     nonempty = transfer and name == "pascal07"
@@ -45,9 +46,7 @@ def check(name, octave, transfer=False, evidence=False, joint=False):
     env = dict(os.environ)
     env["NAIL_NATIVE_DIR"] = str(Path(nail.__file__).resolve().parents[1] / "matlab")
     env["NAIL_MODE"] = (
-        "joint"
-        if joint
-        else "evidence"
+        method_name(joint, balanced)
         if evidence
         else ("transfer" if transfer else "refined")
     )
@@ -61,7 +60,9 @@ def check(name, octave, transfer=False, evidence=False, joint=False):
         subprocess.run([octave, "-qf", "--eval", NATIVE], cwd=tmp, env=env, check=True)
         for kernel in ("gaussian", "linear"):
             if transfer:
-                cfg = transfer_options(kernel=kernel, seed=1, joint=joint)
+                cfg = transfer_options(
+                    kernel=kernel, seed=1, joint=joint or balanced, balanced=balanced
+                )
                 model = fit_transfer(
                     trial.raw,
                     trial.weak,
@@ -102,6 +103,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--octave", default="octave-cli")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--balanced", action="store_true", help="Compare v6 instead of v2"
+    )
     modes.add_argument("--joint", action="store_true", help="Compare v5 instead of v2")
     modes.add_argument(
         "--evidence", action="store_true", help="Compare v4 instead of v2"
@@ -121,4 +125,4 @@ if __name__ == "__main__":
     )
     with threadpool_limits(limits=1):
         for name in args.data:
-            check(name, octave, args.transfer, args.evidence, args.joint)
+            check(name, octave, args.transfer, args.evidence, args.joint, args.balanced)
