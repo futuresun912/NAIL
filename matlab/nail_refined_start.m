@@ -12,7 +12,9 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % and uses observed label likelihoods and a diagonal kernel correction
 % for larger label spaces. Mode 'joint' uses the same initialization.
 % Mode 'balanced' uses the observed label fractions to adjust both
-% estimates above 32 labels. In all modes opts.nonempty defaults to false.
+% estimates above 32 labels. Mode 'support' also compares positive and
+% negative conditional likelihoods for 17 to 32 labels (v7).
+% In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
 if ~isscalar(opts) || ~isstruct(opts)
@@ -38,7 +40,7 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.evidence=isfield(opts,'mode') && any(strcmpi(opts.mode,{'evidence','joint','balanced'}));
+opts.evidence=isfield(opts,'mode') && any(strcmpi(opts.mode,{'evidence','joint','balanced','support'}));
 opts.transfer=opts.evidence || (isfield(opts,'mode') && strcmpi(opts.mode,'transfer'));
 if ~isfield(opts,'ridge')
     if opts.transfer, opts.ridge=4; else, opts.ridge=8; end
@@ -81,9 +83,9 @@ if c<=16
     estimate=@(r) condition_rows(A,d,r,known);
 else
     if c<=32
-        [delta,denom,joint,present]=association_map(y,known,prior,6,0.25);
+        [delta,denom,joint,present,count]=association_map(y,known,prior,6,0.25);
     else
-        [delta,denom,joint,present]=association_map(y,known,prior,4,0.05);
+        [delta,denom,joint,present,count]=association_map(y,known,prior,4,0.05);
     end
     estimate=@(r) (r*delta)./denom;
 end
@@ -106,13 +108,15 @@ if c<=16
     if o.evidence, correction=1.1*correction; end
     warm=prior+1.5*f+correction;
 elseif o.evidence
-    balanced=c>32 && strcmpi(o.mode,'balanced');
+    support=strcmpi(o.mode,'support');
+    balanced=c>32 && (support || strcmpi(o.mode,'balanced'));
     coverage=1;
     if balanced
         visible=mean(known,2);
         coverage=mean(visible(seen));
     end
-    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,y,known,prior,joint,present,coverage);
+    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,y,known,prior, ...
+        joint,present,count,coverage,support && c<=32);
     if c>32
         linear=min(1,max(0,prior+2*f+estimate((y-prior-f).*known)));
         if balanced
@@ -141,7 +145,8 @@ if o.nonempty
 end
 end
 
-function warm=evidence_scores(d,ridge,f,rhs,seen,y,known,prior,joint,present,coverage)
+function warm=evidence_scores(d,ridge,f,rhs,seen,y,known,prior, ...
+        joint,present,count,coverage,contrast)
 % Use each target's co-occurrence counts with visible positive and
 % negative labels. The diagonal contributes zero log evidence.
 c=size(y,2);
@@ -152,15 +157,26 @@ else
 end
 co=(joint+shrink*prior)./(present+shrink);
 co(1:c+1:end)=prior;
-pos=log(co')-log(prior');
-neg=log1p(-co')-log1p(-prior');
+if contrast
+    % Row j gives P(label i=1 | label j=0) on overlapping observations.
+    den=(present'-joint+shrink*prior)./(count-present+shrink);
+    den(1:c+1:end)=prior;
+    pos=log(co./den)';
+    neg=0.75*(log1p(-co')-log1p(-den'));
+else
+    pos=log(co')-log(prior');
+    neg=log1p(-co')-log1p(-prior');
+end
 evidence=(y*pos)./max(1,sum(y,2))+(known-y)*neg;
 % Diagonal approximation using the same right-hand side as the ridge
 % solve. Rows excluded from that solve have no self influence.
 leverage=d(seen)./(d(seen)+ridge+0.5);
 f(seen,:)=(f(seen,:)-leverage.*rhs)./(1-leverage);
 feature=min(8,max(-8,f.*(6./sqrt(prior.*(1-prior)+offset))));
-logits=log(prior./(1-prior))+evidence+feature-center*log(mean(exp(feature),1));
+% Limit extreme rows' influence on the column center only.
+baseline=feature;
+if contrast, baseline=min(2,max(-2,baseline)); end
+logits=log(prior./(1-prior))+evidence+feature-center*log(mean(exp(baseline),1));
 warm=1./(1+exp(-logits));
 end
 
@@ -285,11 +301,22 @@ function z=association(y,known,prior,f,shrink,reg,sub)
 z=(((y-prior-sub*f).*known)*delta)./denom;
 end
 
-function [delta,denom,joint,present]=association_map(y,known,prior,shrink,reg)
+function [delta,denom,joint,present,count]=association_map(y,known,prior,shrink,reg)
 % Shrink the positive-versus-negative differences to the column priors.
-joint=y'*y;
-present=y'*known;
-count=known'*known;
+% Binary counts are exact in single precision through 2^24 rows.
+% Fully unlabeled rows contribute zero. Keep smoothing in double precision.
+if size(y,2)>32 && size(y,1)<=2^24 && ~issparse(known)
+    seen=find(any(known,2));
+    pos=single(y(seen,:));
+    mask=single(known(seen,:));
+    joint=double(pos'*pos);
+    present=double(pos'*mask);
+    count=double(mask'*mask);
+else
+    joint=y'*y;
+    present=y'*known;
+    count=known'*known;
+end
 delta=(joint+shrink*prior)./(present+shrink) ...
     -(present'-joint+shrink*prior)./(count-present+shrink);
 delta(1:size(y,2)+1:end)=0;

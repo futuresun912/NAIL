@@ -37,6 +37,23 @@ for c=[6,16,17,32,33,70]
     [~,~,~,u]=nail_refined_start(X,Y,Ox,Oy,o);
     assert(isequal(u,ones(1,numel(X))/numel(X)));
 end
+% Constant features remove the ridge signal. Compare the large-label
+% transfer estimate to full double counts including wholly unlabeled rows.
+Y=double(rand(187,65)<0.06);
+Oy=rand(size(Y))<0.45;
+Oy(1:3:end,:)=false;
+Oy(:,end)=false;
+known=double(Oy);
+y=Y.*known;
+prior=(sum(y,1)+0.5)./(sum(known,1)+1);
+joint=y'*y; present=y'*known; count=known'*known;
+delta=(joint+4*prior)./(present+4)-(present'-joint+4*prior)./(count-present+4);
+delta(1:size(Y,2)+1:end)=0;
+adjust=(((y-prior).*known)*delta)./(1+0.05*(known*abs(delta)));
+expected=min(1-1e-4,max(1e-4,prior+adjust));
+[~,~,P]=nail_refined_start({ones(187,3)},Y,true(187,1),Oy,struct('mode','transfer'));
+assert(max(abs(P(:)-expected(:)))<1e-12);
+
 % A single constant view has zero kernel. Fully unlabelled rows must then
 % receive exactly the smoothed label priors, regardless of the ridge value.
 Y=[1 1;0 1;1 1;NaN NaN];

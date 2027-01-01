@@ -16,6 +16,9 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % mapping and bias updates above 32 labels (v5).
 % Set opts.mode='balanced' for v6. Above 32 labels it adapts the initial
 % scores and limits the bias direction using observed label coverage.
+% Set opts.mode='support' for v7 conditional evidence at 17 to 32 labels
+% and observation-dependent label updates above 32 labels. In this mode
+% model.offset includes the learned adjustment to the initial logits.
 % Set opts.nonempty=true only if samples must have at least one positive
 % label. This opt-in prior affects partially observed all-negative rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
@@ -72,22 +75,41 @@ if o.refined
     D.offset=o.residual*(log(p0./(1-p0))/2.7-(F*U{end}+b));
 end
 model.initial = sigmoid(F*U{end}+b+D.offset);
-model.offset = D.offset;
 model.reliability = rel;
 alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
-balanced = strcmp(o.mode,'balanced') && c>32;
+support = strcmp(o.mode,'support') && c>32;
+balanced = support || (strcmp(o.mode,'balanced') && c>32);
 rescale = balanced || (strcmp(o.mode,'joint') && c>32);
+D.design = [];
+biasLimit = Inf;
 if balanced
     visible = mean(Oy,2);
-    biasLimit = 0.04*mean(visible(visible>0))*sqrt(c);
+    coverage = mean(visible(visible>0));
+    if ~any(strcmp(o.variant,{'uncapped','squared_uncapped'}))
+        biasLimit = 0.04*coverage*sqrt(c);
+    end
 end
 if rescale
     % Only observed labels enter this diagonal variance estimate.
-    biasScale = 1./(prior.*(1-prior));
-    biasScale = biasScale/mean(biasScale);
+    biasScale = 1;
+    if ~strcmp(o.variant,'no_bias_scaling')
+        biasScale = 1./(prior.*(1-prior));
+        biasScale = biasScale/mean(biasScale);
+    end
+    headScale = k;
+    if support
+        strength = min(1,4*(1-coverage)^2);
+        if ~strcmp(o.variant,'constant_bias')
+            D.design = 1-(8*strength)*warm;
+        end
+        if ~strcmp(o.variant,'constant_head')
+            headScale = k*(1+strength*(1./sqrt(max(prior,1/4096))-1));
+        end
+    end
+    if strcmp(o.variant,'no_head_scaling'), headScale = 1; end
 end
 for it = 1:o.maxIter
     [base,~,~,gF,gU,gb] = objective(D,o,F,U,b,alpha,beta);
@@ -105,9 +127,9 @@ for it = 1:o.maxIter
     db = gb/max(0.25*o.lambda*n,1);
     if rescale
         % Scale the proposed directions, keeping the original Armijo slope.
-        du{end} = k*du{end};
+        du{end} = du{end}.*headScale;
         db = db.*biasScale;
-        if balanced
+        if isfinite(biasLimit)
             % Bound the entire direction before selecting a joint step.
             magnitude = norm(db);
             if magnitude>biasLimit
@@ -115,11 +137,17 @@ for it = 1:o.maxIter
             end
         end
     end
+    % A coefficient step changes logits by -step*db.*design. The ordinary
+    % intercept covers its constant part. Retry from the accepted offset.
+    if ~isempty(D.design), oldOffset = D.offset; end
     accepted = false;
     ut = cell(1,m+1);
     for trial = 1:28
         ft = simplex(F-step*df);
         bt = b-step*db;
+        if ~isempty(D.design)
+            D.offset = oldOffset-(step*db).*(D.design-1);
+        end
         slope = sum(gF(:).*(ft(:)-F(:))) + gb*(bt-b)';
         for v = 1:m+1
             ut{v} = U{v}-step*du{v};
@@ -150,6 +178,7 @@ shift = min(U{end},[],1);
 U{end} = U{end}-shift;
 b = b+k*shift;
 P = sigmoid(F*U{end}+b+D.offset);
+model.offset = D.offset;
 model.F = F; model.U = U; model.b = b; model.alpha = alpha; model.beta = beta;
 model.iterations = it; model.trace = trace(1:it,:); model.loss = trace(1:it,2);
 model.options = o; model.residuals = J; model.HSIC = S;
@@ -314,7 +343,11 @@ if grad
     g = zeros(size(logits)); g(D.idx) = dz;
     gF = gF+g*U{end}';
     gU{end} = F'*g;
-    gb = sum(g,1);
+    if isempty(D.design)
+        gb = sum(g,1);
+    else
+        gb = sum(g.*D.design,1);
+    end
 end
 S = zeros(m+1);
 if o.mu==0 || strcmp(o.variant,'no_hsic') || size(F,2)==1, return; end
@@ -382,9 +415,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced'}));
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint or balanced with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced or support with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
@@ -410,10 +443,16 @@ validateattributes(o.seed,{'numeric'},{'scalar','nonnegative','finite','integer'
 validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'});
 validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
 validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
-if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ...
-        ~any(strcmp(o.variant,{'full','no_hsic','squared','uniform','bce'}))
+variants = {'full','no_hsic','squared','uniform','bce'};
+if any(strcmp(o.mode,{'joint','balanced','support'}))
+    variants = [variants {'no_bias_scaling','no_head_scaling'}];
+end
+if strcmp(o.mode,'support')
+    variants = [variants {'constant_bias','constant_head','uncapped','squared_uncapped'}];
+end
+if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ~any(strcmp(o.variant,variants))
     error('NAIL:Options','Invalid kernel or ablation variant.');
 end
 o.rbf = strcmpi(o.kernel,'gaussian');
-o.squared = strcmp(o.variant,'squared');
+o.squared = any(strcmp(o.variant,{'squared','squared_uncapped'}));
 end
