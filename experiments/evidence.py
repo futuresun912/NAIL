@@ -1,4 +1,4 @@
-"""Compare consecutive NAIL releases on identical splits (v4–v6)."""
+"""Compare consecutive NAIL releases on identical splits (v4–v7)."""
 
 import argparse
 import csv
@@ -18,38 +18,48 @@ from experiments.transfer import FIELDS, score
 from nail.data import SIZES, load, split
 
 
-def method_name(joint=False, balanced=False):
+def method_name(joint=False, balanced=False, support=False):
+    if support:
+        return "support"
     return "balanced" if balanced else ("joint" if joint else "evidence")
 
 
-def versions(joint=False, balanced=False):
+def versions(joint=False, balanced=False, support=False):
+    if support:
+        return "v6", "v7"
     if balanced:
         return "v5", "v6"
     return ("v4", "v5") if joint else ("v3", "v4")
 
 
-def first_confirmation(joint, balanced):
+def first_confirmation(joint, balanced, support=False):
+    if support:
+        return 1101
     return 901 if balanced else (701 if joint else 501)
 
 
-def defaults(joint=False, balanced=False):
-    first = first_confirmation(joint, balanced)
+def defaults(joint=False, balanced=False, support=False):
+    first = first_confirmation(joint, balanced, support)
     return (*range(1, 11), *range(first, first + 10))
 
 
 MASKS = ("ids", "train", "ox", "oy")
 
 
-def evaluate(t, seed, name, old, joint=False, balanced=False):
+def evaluate(t, seed, name, old, joint=False, balanced=False, support=False):
     """Time only preprocessing, fitting and scoring. Alternate order by seed."""
     weak = t.weak
     prior = name == "pascal07"
     archive = {k: getattr(t, k) for k in MASKS}
     archive["baseline"] = "in_tree" if old is nail else "separate"
-    base, current = versions(joint, balanced)
+    base, current = versions(joint, balanced, support)
     cases = [(base, old), (current, nail)]
     # A separate checkout only accepts options available in its own release.
-    settings = {"v5": {"joint": True}, "v6": {"balanced": True}}
+    settings = {
+        "v5": {"joint": True},
+        "v6": {"balanced": True},
+        "v7": {"support": True},
+    }
     starts = {}
     if seed % 2:
         cases.reverse()
@@ -71,7 +81,7 @@ def evaluate(t, seed, name, old, joint=False, balanced=False):
                 beta=model.beta,
                 reliability=model.reliability,
             )
-    if current == "v5":
+    if current == "v5" or (current == "v7" and not 16 < weak.shape[1] <= 32):
         np.testing.assert_allclose(starts[base], starts[current], rtol=1e-7, atol=1e-8)
     if seed <= 10:
         archive["linear"] = nail.fit_transfer(
@@ -95,7 +105,9 @@ def evaluate(t, seed, name, old, joint=False, balanced=False):
     return archive
 
 
-def verify(t, seed, name, z, replay=False, *, joint=False, balanced=False):
+def verify(
+    t, seed, name, z, replay=False, *, joint=False, balanced=False, support=False
+):
     """Validate the split and descent checks before computing any metrics."""
     for key in MASKS:
         np.testing.assert_array_equal(z[key], getattr(t, key))
@@ -109,7 +121,7 @@ def verify(t, seed, name, z, replay=False, *, joint=False, balanced=False):
         if not np.isfinite(z[key]).all() or np.any(z[key] < 0):
             raise ValueError("Invalid weight")
     np.testing.assert_allclose(np.linalg.norm(z["beta"], axis=1), 1.0)
-    pair = versions(joint, balanced)
+    pair = versions(joint, balanced, support)
     for version in pair:
         trace = z[version + "_trace"]
         if (
@@ -126,7 +138,7 @@ def verify(t, seed, name, z, replay=False, *, joint=False, balanced=False):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError("Invalid timing")
     if replay:
-        fresh = evaluate(t, seed, name, nail, joint, balanced)
+        fresh = evaluate(t, seed, name, nail, joint, balanced, support)
         for key in (
             *pair,
             "start",
@@ -180,8 +192,8 @@ def write(path, rows):
         writer.writerows(rows)
 
 
-def summarize(rows, joint=False, balanced=False):
-    previous, current = versions(joint, balanced)
+def summarize(rows, joint=False, balanced=False, support=False):
+    previous, current = versions(joint, balanced, support)
     groups = defaultdict(list)
     if len({r["baseline"] for r in rows}) != 1:
         raise ValueError("Do not mix in-tree and separate baselines")
@@ -227,9 +239,9 @@ def summarize(rows, joint=False, balanced=False):
 
 
 def run(args):
-    joint, balanced = args.joint, args.balanced
-    base, current = versions(joint, balanced)
-    refit = (1, first_confirmation(joint, balanced))
+    joint, balanced, support = args.joint, args.balanced, args.support
+    base, current = versions(joint, balanced, support)
+    refit = (1, first_confirmation(joint, balanced, support))
     old = release_module(args.baseline) if args.baseline else nail
     root = args.out
     root.mkdir(exist_ok=True, parents=True)
@@ -247,29 +259,41 @@ def run(args):
             )
             path = root / f"{name}_{seed:03}.npz"
             if fitting:
-                z = evaluate(t, seed, name, old, joint, balanced)
+                z = evaluate(t, seed, name, old, joint, balanced, support)
                 if args.reference and seed <= 10:
                     with np.load(args.reference / path.name) as prev:
                         for key in MASKS:
                             np.testing.assert_array_equal(z[key], prev[key])
-                        # Only the v4 to v5 comparison shares a warm start.
-                        for key in (base, "start") if current == "v5" else (base,):
+                        # v7 keeps the v6 start outside the medium label regime.
+                        same_start = current == "v5" or (
+                            current == "v7" and not 16 < t.y.shape[1] <= 32
+                        )
+                        for key in (base, "start") if same_start else (base,):
                             np.testing.assert_allclose(
                                 z[key], prev[key], rtol=1e-7, atol=1e-8
                             )
-                rows = verify(t, seed, name, z, joint=joint, balanced=balanced)
+                rows = verify(
+                    t, seed, name, z, joint=joint, balanced=balanced, support=support
+                )
                 np.savez_compressed(path, **z)
             else:
                 with np.load(path) as z:
                     rows = verify(
-                        t, seed, name, z, replay, joint=joint, balanced=balanced
+                        t,
+                        seed,
+                        name,
+                        z,
+                        replay,
+                        joint=joint,
+                        balanced=balanced,
+                        support=support,
                     )
             all_rows.extend(rows)
             print(name, seed, "refit" if replay else "checked", flush=True)
     write(root / "trials.csv", all_rows)
     write(
-        root / f"{method_name(joint, balanced)}_summary.csv",
-        summarize(all_rows, joint, balanced),
+        root / f"{method_name(joint, balanced, support)}_summary.csv",
+        summarize(all_rows, joint, balanced, support),
     )
 
 
@@ -279,6 +303,11 @@ if __name__ == "__main__":
     cli.add_argument("--seeds", nargs="+", type=int)
     cli.add_argument("--out", type=Path)
     releases = cli.add_mutually_exclusive_group()
+    releases.add_argument(
+        "--support",
+        action="store_true",
+        help="Compare v7 with v6 on seeds 1–10 and 1101–1110",
+    )
     releases.add_argument(
         "--balanced",
         action="store_true",
@@ -290,6 +319,9 @@ if __name__ == "__main__":
         help="Compare v5 against v4 (seeds 1–10 and 701–710)",
     )
     modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--v6", type=Path, help="Trusted v6 checkout at e8635cf for --support"
+    )
     modes.add_argument(
         "--v5", type=Path, help="Use a trusted v5 checkout at 1807e67 with --balanced"
     )
@@ -311,12 +343,16 @@ if __name__ == "__main__":
         "--reference", type=Path, help="Optional baseline archive of main trials"
     )
     args = cli.parse_args()
-    base, _ = versions(args.joint, args.balanced)
+    base, _ = versions(args.joint, args.balanced, args.support)
     args.baseline = getattr(args, base)
-    if (args.v3 or args.v4 or args.v5) and not args.baseline:
-        cli.error("Use --v5 with --balanced, --v4 with --joint or --v3 with neither")
-    args.seeds = args.seeds or defaults(args.joint, args.balanced)
-    args.out = args.out or Path("runs") / method_name(args.joint, args.balanced)
+    if (args.v3 or args.v4 or args.v5 or args.v6) and not args.baseline:
+        cli.error(
+            "Use --v6 with --support, --v5 with --balanced, --v4 with --joint or --v3 with neither"
+        )
+    args.seeds = args.seeds or defaults(args.joint, args.balanced, args.support)
+    args.out = args.out or Path("runs") / method_name(
+        args.joint, args.balanced, args.support
+    )
     if len(set(args.data)) != len(args.data) or len(set(args.seeds)) != len(args.seeds):
         cli.error("Datasets and seeds must be unique")
     with threadpool_limits(limits=1):

@@ -1,6 +1,7 @@
 """Corel5k linear-HSIC ablations at five levels of label missingness.
 
-Use --evidence for v4, --joint for v5 or --balanced for v6. Each reports the mean and
+Use --evidence for v4, --joint for v5, --balanced for v6 or --support for v7.
+Each reports the mean and
 sample deviation. Deltas and strict wins compare full against that variant.
 """
 
@@ -16,6 +17,7 @@ from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from experiments.evidence import method_name
+from experiments.frequency import by_support
 from experiments.transfer import FIELDS, score
 from nail.data import load, split
 from nail.metrics import metrics
@@ -28,8 +30,19 @@ VARIANTS = ("full", "squared", "no_hsic", "bce", "uniform")
 CONTROLS = ("v4", "no_bias_scaling", "no_head_scaling")
 
 
-def variants(joint, balanced=False):
+def variants(joint, balanced=False, support=False):
     # Compute the nonadaptive kernel last.
+    if support:
+        return (
+            *VARIANTS[:-1],
+            "constant_bias",
+            "constant_head",
+            "uncapped",
+            "squared_uncapped",
+            "v6",
+            "v6_squared",
+            "uniform",
+        )
     if balanced:
         return (
             *VARIANTS[:-1],
@@ -61,7 +74,7 @@ def evaluate(t, seed):
         yield dict(seed=seed, variant=variant, **metrics(t.y, p, t.hidden))
 
 
-def evaluate_evidence(t, seed, blocks, joint=False, balanced=False):
+def evaluate_evidence(t, seed, blocks, joint=False, balanced=False, support=False):
     weak, mask = t.weak, t.hidden
     controls = {
         "v4": "full",
@@ -70,16 +83,32 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False):
         "uncapped": "full",
         "squared_uncapped": "squared",
     }
-    for variant in variants(joint, balanced):
+    if support:
+        # The two releases share exactly the same Corel5k warm start.
+        if weak.shape[1] <= 32:
+            raise ValueError("The v7 sweep requires more than 32 labels")
+        controls = {"v6": "full", "v6_squared": "squared"}
+
+    def record(label, p):
+        row = dict(seed=seed, variant=label, **score(t, p, mask))
+        if support:
+            rare = next(
+                (g for g in by_support(weak, t.y, p, mask) if g["support"] == "0-5"), {}
+            )
+            for metric in ("win_fraction", "recall", "f1"):
+                row["rare_" + metric] = rare.get(metric, "")
+        return row
+
+    for variant in variants(joint, balanced, support):
         cfg = transfer_options(
             seed=seed,
             kernel="linear",
             variant=controls.get(variant, variant),
             joint=(joint or balanced) and variant != "v4",
-            balanced=balanced and variant not in controls,
+            balanced=support or (balanced and variant not in controls),
+            support=support and variant not in controls,
         )
-        # Refit the uniform kernel. Only the two old-release controls need a
-        # second warm start from the adaptive kernel. Both use the v5 solver.
+        # Refit the uniform kernel. The v6 sweep also needs a v5 start.
         if variant in ("full", "uniform"):
             prep, rel = blocks.combine(
                 weak, adaptive=variant != "uniform", sharpen=True
@@ -91,6 +120,7 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False):
                 cfg.ridge,
                 evidence=True,
                 balanced=balanced and variant != "v5",
+                support=support,
             )
         model = optimize(
             prep, weak, cfg, warm, reliability=rel, residual=1.0, canonical=True
@@ -104,14 +134,14 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False):
             initial = model.initial
         elif variant != "uniform":
             np.testing.assert_array_equal(model.initial, initial)
-        yield dict(seed=seed, variant=variant, **score(t, model.scores(), mask))
+        yield record(variant, model.scores())
         if variant == "full":
-            yield dict(seed=seed, variant="start", **score(t, model.initial, mask))
+            yield record("start", model.initial)
 
 
-def summarize(rows, seeds, joint=False, balanced=False):
+def summarize(rows, seeds, joint=False, balanced=False, support=False):
     by_key = {(r["missing_pct"], r["variant"], r["seed"]): r for r in rows}
-    methods = (*variants(joint, balanced), "start")
+    methods = (*variants(joint, balanced, support), "start")
     expected = {(r, v, s) for r in RATES for v in methods for s in seeds}
     if len(by_key) != len(rows) or set(by_key) != expected:
         raise ValueError("Incomplete or duplicated sweep")
@@ -155,10 +185,13 @@ def main():
         action="store_true",
         help="Run v6 with both capped and uncapped controls",
     )
+    modes.add_argument(
+        "--support", action="store_true", help="Run v7 with bias and mapping controls"
+    )
     modes.add_argument("--evidence", action="store_true", help="Run the v4 sweep")
     args = cli.parse_args()
-    extended = args.evidence or args.joint or args.balanced
-    mode = method_name(args.joint, args.balanced)
+    extended = args.evidence or args.joint or args.balanced or args.support
+    mode = method_name(args.joint, args.balanced, args.support)
     if extended and len(set(args.seeds)) != len(args.seeds):
         cli.error("Use distinct seeds for paired comparisons")
     if args.out is None:
@@ -186,7 +219,9 @@ def main():
                     np.testing.assert_array_equal(t.ids, ids)
                     np.testing.assert_array_equal(t.ox, ox)
                     np.testing.assert_array_equal(t.train, train)
-                runs = evaluate_evidence(t, seed, blocks, args.joint, args.balanced)
+                runs = evaluate_evidence(
+                    t, seed, blocks, args.joint, args.balanced, args.support
+                )
             else:
                 runs = evaluate(t, seed)
             results.extend(dict(missing_pct=rate, **r) for r in runs)
@@ -201,7 +236,7 @@ def main():
     if extended:
         write(
             args.out / f"{mode}_sweep.csv",
-            summarize(trials, args.seeds, args.joint, args.balanced),
+            summarize(trials, args.seeds, args.joint, args.balanced, args.support),
         )
 
 

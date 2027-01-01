@@ -1,4 +1,4 @@
-"""Compare Python and GNU Octave on identical masked rows for v2 through v6."""
+"""Compare Python and GNU Octave on identical masked rows for v2 through v7."""
 
 import argparse
 import os
@@ -31,7 +31,16 @@ end
 """
 
 
-def check(name, octave, transfer=False, evidence=False, joint=False, balanced=False):
+def check(
+    name,
+    octave,
+    transfer=False,
+    evidence=False,
+    joint=False,
+    balanced=False,
+    support=False,
+):
+    balanced = balanced or support
     evidence = evidence or joint or balanced
     transfer = transfer or evidence
     image = name in ("pascal07", "corel5k")
@@ -46,7 +55,7 @@ def check(name, octave, transfer=False, evidence=False, joint=False, balanced=Fa
     env = dict(os.environ)
     env["NAIL_NATIVE_DIR"] = str(Path(nail.__file__).resolve().parents[1] / "matlab")
     env["NAIL_MODE"] = (
-        method_name(joint, balanced)
+        method_name(joint, balanced, support)
         if evidence
         else ("transfer" if transfer else "refined")
     )
@@ -61,7 +70,11 @@ def check(name, octave, transfer=False, evidence=False, joint=False, balanced=Fa
         for kernel in ("gaussian", "linear"):
             if transfer:
                 cfg = transfer_options(
-                    kernel=kernel, seed=1, joint=joint or balanced, balanced=balanced
+                    kernel=kernel,
+                    seed=1,
+                    joint=joint or balanced,
+                    balanced=balanced,
+                    support=support,
                 )
                 model = fit_transfer(
                     trial.raw,
@@ -104,6 +117,9 @@ if __name__ == "__main__":
     parser.add_argument("--octave", default="octave-cli")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--support", action="store_true", help="Compare v7 instead of v2"
+    )
+    modes.add_argument(
         "--balanced", action="store_true", help="Compare v6 instead of v2"
     )
     modes.add_argument("--joint", action="store_true", help="Compare v5 instead of v2")
@@ -125,4 +141,12 @@ if __name__ == "__main__":
     )
     with threadpool_limits(limits=1):
         for name in args.data:
-            check(name, octave, args.transfer, args.evidence, args.joint, args.balanced)
+            check(
+                name,
+                octave,
+                args.transfer,
+                args.evidence,
+                args.joint,
+                args.balanced,
+                args.support,
+            )

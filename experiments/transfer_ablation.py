@@ -18,12 +18,17 @@ from nail.refine import prepare_blocks
 from nail.transfer import transfer_start
 
 
-def cases(t, seed, name, noisy, evidence=False, joint=False, balanced=False):
+def cases(
+    t, seed, name, noisy, evidence=False, joint=False, balanced=False, support=False
+):
+    balanced = balanced or support
     evidence = evidence or joint or balanced
     nonempty = name == "pascal07"
     noise = 10000 + seed if noisy else None
     weak = t.weak
-    opt = transfer_options(seed=seed, joint=joint or balanced, balanced=balanced)
+    opt = transfer_options(
+        seed=seed, joint=joint or balanced, balanced=balanced, support=support
+    )
     if noisy and not evidence:
         yield (
             "v2",
@@ -33,7 +38,12 @@ def cases(t, seed, name, noisy, evidence=False, joint=False, balanced=False):
         )
     blocks = prepare_blocks(t.raw, t.ox, noise=noise)
     prep, rel = blocks.combine(weak, sharpen=True)
-    init = {"nonempty": nonempty, "evidence": evidence, "balanced": balanced}
+    init = {
+        "nonempty": nonempty,
+        "evidence": evidence,
+        "balanced": balanced,
+        "support": support,
+    }
     warm = transfer_start(prep, weak, opt.ridge, **init)
 
     def fit(o, start=warm):
@@ -42,12 +52,12 @@ def cases(t, seed, name, noisy, evidence=False, joint=False, balanced=False):
         ).scores()
 
     if noisy and balanced:
-        # Rebuild the control with v5's own initialization on identical noise.
-        old = transfer_options(seed=seed, joint=True)
+        # Rebuild the prior release's initializer on the identical noisy views.
+        old = transfer_options(seed=seed, joint=True, balanced=support)
         old_warm = transfer_start(
-            prep, weak, old.ridge, nonempty=nonempty, evidence=True
+            prep, weak, old.ridge, nonempty=nonempty, evidence=True, balanced=support
         )
-        yield "v5", fit(old, old_warm)
+        yield ("v6" if support else "v5"), fit(old, old_warm)
     elif noisy and joint:
         yield "v4", fit(replace(opt, joint=False))
     elif noisy and evidence:
@@ -100,10 +110,11 @@ def main():
     modes.add_argument("--evidence", action="store_true", help="Run v4 ablations")
     modes.add_argument("--joint", action="store_true", help="Run v5 ablations")
     modes.add_argument("--balanced", action="store_true", help="Run v6 ablations")
+    modes.add_argument("--support", action="store_true", help="Run v7 ablations")
     args = cli.parse_args()
     mode = (
-        method_name(args.joint, args.balanced)
-        if args.evidence or args.joint or args.balanced
+        method_name(args.joint, args.balanced, args.support)
+        if args.evidence or args.joint or args.balanced or args.support
         else "transfer"
     )
     if args.out is None:
@@ -119,7 +130,14 @@ def main():
             )
             for noisy in [False, True] if name == "emotions" else [False]:
                 for label, p in cases(
-                    t, seed, name, noisy, args.evidence, args.joint, args.balanced
+                    t,
+                    seed,
+                    name,
+                    noisy,
+                    args.evidence,
+                    args.joint,
+                    args.balanced,
+                    args.support,
                 ):
                     for task, mask in [("hidden", t.hidden), ("holdout", t.holdout)]:
                         results.append(

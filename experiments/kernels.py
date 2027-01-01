@@ -1,4 +1,4 @@
-"""Time independent and shared v5 or v6 fits for both HSIC kernels."""
+"""Time independent and shared v5 through v7 fits for both HSIC kernels."""
 
 import argparse
 import sys
@@ -16,8 +16,10 @@ from nail import fit_transfer, transfer_options
 from nail.data import SIZES, load, split
 
 
-def compare(t, name, seed, balanced=False):
-    options = transfer_options(seed=seed, joint=True, balanced=balanced)
+def compare(t, name, seed, balanced=False, support=False):
+    options = transfer_options(
+        seed=seed, joint=True, balanced=balanced or support, support=support
+    )
     inputs = t.raw, t.weak, t.ox
     kw = {"nonempty": name == "pascal07"}
     row = {"dataset": name, "seed": seed}
@@ -45,7 +47,7 @@ def compare(t, name, seed, balanced=False):
     return row
 
 
-def run(root, balanced=False):
+def run(root, balanced=False, support=False):
     root.mkdir(parents=True, exist_ok=True)
     trials = []
     summary = []
@@ -56,7 +58,7 @@ def run(root, balanced=False):
             t = split(
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
-            rows.append(compare(t, name, seed, balanced))
+            rows.append(compare(t, name, seed, balanced, support))
             print(name, seed, flush=True)
         trials.extend(rows)
         result = {"dataset": name, "n": len(rows)}
@@ -66,15 +68,17 @@ def run(root, balanced=False):
                 result[key] = reduce_values(r[key] for r in rows)
         summary.append(result)
     write(root / "kernel_trials.csv", trials)
-    mode = method_name(joint=True, balanced=balanced)
+    mode = method_name(joint=True, balanced=balanced, support=support)
     write(root / f"{mode}_kernels.csv", summary)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--out", type=Path)
-    cli.add_argument("--balanced", action="store_true", help="Time v6 instead of v5")
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument("--support", action="store_true", help="Time v7 instead of v5")
+    modes.add_argument("--balanced", action="store_true", help="Time v6 instead of v5")
     args = cli.parse_args()
-    mode = method_name(joint=True, balanced=args.balanced)
+    mode = method_name(joint=True, balanced=args.balanced, support=args.support)
     with threadpool_limits(limits=1):
-        run(args.out or Path("runs") / mode, args.balanced)
+        run(args.out or Path("runs") / mode, args.balanced, args.support)

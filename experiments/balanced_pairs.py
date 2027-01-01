@@ -1,4 +1,4 @@
-"""Paired Corel5k contrasts for v6. Resample splits, keeping nested rates together."""
+"""Paired contrasts for v6 and v7. Resample splits, keeping nested rates together."""
 
 import argparse
 import csv
@@ -47,8 +47,9 @@ def read(path):
         yield from csv.DictReader(stream)
 
 
-def analyze(root):
-    seeds = defaults(balanced=True)
+def analyze(root, *, support=False):
+    seeds = defaults(balanced=True, support=support)
+    models = ("v7", "v6", "start") if support else ("v6", "v5", "start")
     # Share the same bootstrap indices across metrics, controls and rates.
     # Keep the two runs at their original relative sizes in every draw.
     rng = np.random.default_rng(2023)
@@ -62,12 +63,24 @@ def analyze(root):
         ]
     )
 
-    def compare(records, kernel, task, support, keys, methods, fields, missing=50):
+    def compare(
+        records,
+        kernel,
+        task,
+        group,
+        keys,
+        methods,
+        fields,
+        missing=50,
+        *,
+        dataset="corel5k",
+        prefix="",
+    ):
         def values(m, field):
             # Average the five rates per seed before pooling across seeds.
             return np.array(
                 [
-                    np.mean([float(records[(s, *k, m)][field]) for k in keys])
+                    np.mean([float(records[(s, *k, m)][prefix + field]) for k in keys])
                     for s in seeds
                 ]
             )
@@ -76,34 +89,42 @@ def analyze(root):
             full = values(methods[0], field)
             for control in methods[1:]:
                 other = values(control, field)
-                yield dict(
+                row = dict(
                     kernel=kernel,
                     task=task,
-                    support=support,
+                    support=group,
                     missing_pct=missing,
                     control=control,
                     metric=field,
                     **contrast(full, other, samples),
                 )
 
-    gaussian = index(
-        (r for r in read(root / "trials.csv") if r["dataset"] == "corel5k"),
-        "task",
-        "model",
-    )
+                if support:
+                    row = {"dataset": dataset, **row}
+                yield row
+
+    trials = index(read(root / "trials.csv"), "dataset", "task", "model")
     frequency = index(read(root / "frequency_trials.csv"), "task", "support", "model")
     for task in ("hidden", "holdout"):
-        yield from compare(
-            gaussian, "gaussian", task, "all", [(task,)], ("v6", "v5", "start"), FIELDS
-        )
-        for support in ("0-5", "6-20", "21+"):
+        for dataset in ("corel5k", "pascal07") if support else ("corel5k",):
+            yield from compare(
+                trials,
+                "gaussian",
+                task,
+                "all",
+                [(dataset, task)],
+                models,
+                FIELDS,
+                dataset=dataset,
+            )
+        for group in ("0-5", "6-20", "21+"):
             yield from compare(
                 frequency,
                 "gaussian",
                 task,
-                support,
-                [(task, support)],
-                ("v6", "v5", "start"),
+                group,
+                [(task, group)],
+                models,
                 ("win_fraction", "recall", "f1"),
             )
 
@@ -117,10 +138,22 @@ def analyze(root):
         "missing_pct",
         "variant",
     )
-    methods = (*variants(False, True), "start")
+    methods = (*variants(False, True, support), "start")
     expected = {(s, str(rate), m) for s in seeds for rate in RATES for m in methods}
     if set(sweep) != expected:
         raise ValueError("Expected complete main and confirmation sweeps")
+    if support:
+        # At lower missing rates some splits have no hidden rare positives.
+        yield from compare(
+            sweep,
+            "linear",
+            "hidden",
+            "0-5",
+            [("50",)],
+            methods,
+            ("win_fraction", "recall", "f1"),
+            prefix="rare_",
+        )
     rates = [(str(r),) for r in RATES]
     for key in rates:
         yield from compare(
@@ -131,6 +164,9 @@ def analyze(root):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--root", type=Path, default=Path("runs/balanced"))
+    cli.add_argument("--root", type=Path)
+    cli.add_argument("--support", action="store_true", help="Run paired v7 analysis")
     args = cli.parse_args()
-    write(args.root / "balanced_pairs.csv", list(analyze(args.root)))
+    mode = "support" if args.support else "balanced"
+    root = args.root or Path("runs") / mode
+    write(root / f"{mode}_pairs.csv", list(analyze(root, support=args.support)))

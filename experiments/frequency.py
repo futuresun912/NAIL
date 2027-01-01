@@ -49,14 +49,14 @@ def by_support(weak, y, scores, mask):
         }
 
 
-def run(root, balanced=False):
+def run(root, balanced=False, support=False):
     xs, y = load("corel5k")
     data = [x[:, :0] for x in xs], y
     del xs
     rows = []
     groups = defaultdict(list)
-    models = ("start", *versions(joint=True, balanced=balanced))
-    for seed in defaults(joint=True, balanced=balanced):
+    models = ("start", *versions(joint=True, balanced=balanced, support=support))
+    for seed in defaults(joint=True, balanced=balanced, support=support):
         t = split(data, seed, limit=2000)
         with np.load(root / f"corel5k_{seed:03}.npz") as z:
             for key in MASKS:
@@ -70,20 +70,26 @@ def run(root, balanced=False):
                         rows.append(dict(seed=seed, task=task, model=model, **result))
                         groups[task, result["support"], model].append(result)
     summary = []
-    for (task, support, model), items in sorted(groups.items()):
+    for (task, group, model), items in sorted(groups.items()):
         values = {k: mean(r[k] for r in items) for k in items[0] if k != "support"}
         summary.append(
-            dict(task=task, support=support, model=model, n=len(items), **values)
+            dict(task=task, support=group, model=model, n=len(items), **values)
         )
     write(root / "frequency_trials.csv", rows)
-    mode = method_name(joint=True, balanced=balanced)
+    mode = method_name(joint=True, balanced=balanced, support=support)
     write(root / f"{mode}_frequency.csv", summary)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path)
-    cli.add_argument("--balanced", action="store_true", help="Compare v6 with v5")
+    versions_cli = cli.add_mutually_exclusive_group()
+    versions_cli.add_argument(
+        "--support", action="store_true", help="Compare v7 with v6"
+    )
+    versions_cli.add_argument(
+        "--balanced", action="store_true", help="Compare v6 with v5"
+    )
     args = cli.parse_args()
-    mode = method_name(joint=True, balanced=args.balanced)
-    run(args.root or Path("runs") / mode, args.balanced)
+    mode = method_name(joint=True, balanced=args.balanced, support=args.support)
+    run(args.root or Path("runs") / mode, args.balanced, args.support)

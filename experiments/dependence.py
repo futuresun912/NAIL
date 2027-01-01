@@ -19,15 +19,25 @@ from nail.refine import prepare_views
 from nail.transfer import transfer_start
 
 
-def compare(t, seed, name, joint=False, balanced=False):
+def compare(t, seed, name, joint=False, balanced=False, support=False):
+    balanced = balanced or support
     weak = t.weak
     prep, rel = prepare_views(t.raw, t.ox, weak, sharpen=True)
     warm = transfer_start(
-        prep, weak, nonempty=name == "pascal07", evidence=True, balanced=balanced
+        prep,
+        weak,
+        nonempty=name == "pascal07",
+        evidence=True,
+        balanced=balanced,
+        support=support,
     )
     for kernel in ("gaussian", "linear"):
         cfg = transfer_options(
-            kernel=kernel, seed=seed, joint=joint or balanced, balanced=balanced
+            kernel=kernel,
+            seed=seed,
+            joint=joint or balanced,
+            balanced=balanced,
+            support=support,
         )
         row = {"dataset": name, "seed": seed, "kernel": kernel}
         scores = {}
@@ -76,8 +86,9 @@ def main():
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--joint", action="store_true", help="Run v5 instead of v4")
     modes.add_argument("--balanced", action="store_true", help="Run v6 instead of v4")
+    modes.add_argument("--support", action="store_true", help="Run v7 instead of v4")
     args = cli.parse_args()
-    mode = method_name(args.joint, args.balanced)
+    mode = method_name(args.joint, args.balanced, args.support)
     if args.out is None:
         args.out = Path("runs") / mode
     args.out.mkdir(parents=True, exist_ok=True)
@@ -88,7 +99,7 @@ def main():
             t = split(
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
-            rows.extend(compare(t, seed, name, args.joint, args.balanced))
+            rows.extend(compare(t, seed, name, args.joint, args.balanced, args.support))
             print(name, seed, flush=True)
     write(args.out / "dependence_trials.csv", rows)
     write(args.out / f"{mode}_dependence.csv", list(summarize(rows)))
