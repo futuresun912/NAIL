@@ -291,12 +291,30 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
     return correction, prior
 
 
+def _observed_counts(y, obs):
+    # Unlabeled rows contribute nothing. Each binary dot product is a count
+    # bounded by the number of rows, exactly representable up to 2**24.
+    ix = np.flatnonzero(obs.any(1))
+    pos = _observed_copy(y, ix, np.float32)
+    mask = _observed_copy(obs, ix, np.float32)
+    # Restore double precision before smoothing or any other arithmetic.
+    return (
+        (pos.T @ pos).astype(float),
+        (pos.T @ mask).astype(float),
+        (mask.T @ mask).astype(float),
+    )
+
+
 def estimates(weak):
     y, obs, prior = read_labels(weak)
-    known = obs.astype(float)
-    joint = y.T @ y
-    present = y.T @ known
-    count = known.T @ known
+    if len(prior) > 32 and len(obs) <= 2**24:
+        joint, present, count = _observed_counts(y, obs)
+        known = obs.astype(float)
+    else:
+        known = obs.astype(float)
+        joint = y.T @ y
+        present = y.T @ known
+        count = known.T @ known
     return y, known, prior, joint, present, count
 
 

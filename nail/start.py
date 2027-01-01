@@ -72,13 +72,12 @@ def prepare(xs, ox, *, similarity=True, noise=None, max_dim=50):
 
 
 def read_labels(weak):
-    if (
-        weak.ndim != 2
-        or weak.shape[1] == 0
-        or not np.isin(weak[~np.isnan(weak)], [-1, 0, 1]).all()
-    ):
-        raise ValueError("Use 0/1 or -1/+1, with NaN for missing labels")
+    if weak.ndim != 2 or weak.shape[1] == 0:
+        raise ValueError("Expected a sample-by-label matrix with at least one column")
     obs = ~np.isnan(weak)
+    # Avoid copying observed entries into a separate vector for validation.
+    if np.any(obs & (weak != 0) & (weak != 1) & (weak != -1)):
+        raise ValueError("Use 0/1 or -1/+1, with NaN for missing labels")
     if not obs.any():
         raise ValueError("No observed labels")
     y = (weak > 0).astype(float)

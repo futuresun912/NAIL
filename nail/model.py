@@ -28,6 +28,7 @@ class Options:
     variant: str = "full"
     seed: int = 0
     joint: bool = False
+    balanced: bool = False
 
     def __post_init__(self):
         if self.mode not in ("paper", "enhanced", "bias") or self.kernel not in (
@@ -35,14 +36,14 @@ class Options:
             "gaussian",
         ):
             raise ValueError("Unknown mode or kernel")
-        if not isinstance(self.joint, (bool, np.bool_)) or (
-            self.joint and self.mode != "enhanced"
+        if not all(
+            isinstance(v, (bool, np.bool_)) for v in (self.joint, self.balanced)
         ):
-            raise ValueError(
-                "joint must be Boolean and requires enhanced mode when enabled"
-            )
+            raise ValueError("joint and balanced must be Boolean")
+        if (self.joint or self.balanced) and self.mode != "enhanced":
+            raise ValueError("joint and balanced require enhanced mode")
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
-        if self.joint:
+        if self.joint or self.balanced:
             variants += ("no_bias_scaling", "no_head_scaling")
         if self.variant not in variants:
             raise ValueError("Unknown ablation")
@@ -77,6 +78,12 @@ class Model:
         if self.offset is not None:
             z += self.offset
         return expit(z)
+
+
+def label_coverage(observed):
+    """Return row fractions and their average over supervised rows."""
+    rows = observed.mean(axis=1, keepdims=True)
+    return rows, rows[rows > 0].mean()
 
 
 def simplex(x):
@@ -295,7 +302,12 @@ def optimize(
         alpha = reliability / reliability.sum()
     # Use the same large-label regime as the evidence initializer. Scale
     # directions only. The loss and the Armijo derivative use raw gradients.
-    rescale = o.joint and len(prior) > 32
+    rescale = (o.joint or o.balanced) and len(prior) > 32
+    bias_limit = None
+    if rescale and o.balanced:
+        # Ignore rows without supervision, including transductive holdouts.
+        _, coverage = label_coverage(obs)
+        bias_limit = 0.04 * coverage * np.sqrt(len(prior))
     bias_scale = None
     if rescale and o.variant != "no_bias_scaling":
         bias_scale = 1.0 / (prior * (1 - prior))
@@ -325,6 +337,11 @@ def optimize(
         db = gb / max(0.25 * o.lam * n, 1.0)
         if bias_scale is not None:
             db *= bias_scale
+        if bias_limit is not None:
+            # A common scale preserves the descent direction for every loss.
+            norm = np.linalg.norm(db)
+            if norm > bias_limit:
+                db *= bias_limit / norm
         if rescale and o.variant != "no_head_scaling":
             # gU[-1] has no constant component after centering.
             du[-1] *= k

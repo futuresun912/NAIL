@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 from scipy.special import expit, logit
 
-from .model import optimize
+from .model import label_coverage, optimize
 from .refine import (
     _association,
     conditional,
@@ -18,7 +18,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use joint=True to enable the v5 solver and the v4 evidence start."""
+    """Use balanced=True for v6 or joint=True for v5. Both enable evidence."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -37,7 +37,7 @@ def _row_adjustment(warm, y, observed):
     return np.minimum(warm, 1.0 - 1.0e-4)
 
 
-def _log_evidence(terms, diagonal, ridge, soft, feature):
+def _log_evidence(terms, diagonal, ridge, soft, feature, *, coverage=1.0):
     """Combine conditional evidence with a diagonal correction to kernel scores.
 
     The leverage is a regularized proxy, not an exact leave-one-out solve.
@@ -60,24 +60,34 @@ def _log_evidence(terms, diagonal, ridge, soft, feature):
     leverage = (diagonal / (ridge + 0.5) * known.any(1))[:, None]
     right = (y - prior) * known + soft * (1 - known)
     corrected = feature + leverage * (feature - right)
-    variance = prior * (1 - prior) + (0.01 if large else 0.03)
+    variance = prior * (1 - prior) + (0.01 * coverage**2 if large else 0.03)
     lift = np.clip(6.0 * corrected / np.sqrt(variance), -8.0, 8.0)
     center = np.log(np.exp(lift).mean(0))
     return expit(logit(prior) + evidence + lift - (0.5 if large else 1.0) * center)
 
 
 def transfer_start(
-    prep, weak, ridge=4.0, *, nonempty=False, propagate=True, evidence=False
+    prep,
+    weak,
+    ridge=4.0,
+    *,
+    nonempty=False,
+    propagate=True,
+    evidence=False,
+    balanced=False,
 ):
     """Estimate missing labels without changing the observed training mask.
 
     The v3 additive correction remains the default. With evidence=True,
     v4 uses covariance compensation up to 16 labels and log evidence above.
+    The v6 balanced option adjusts the evidence blend above 32 labels.
     """
     if not all(
-        isinstance(v, (bool, np.bool_)) for v in (nonempty, propagate, evidence)
+        isinstance(v, (bool, np.bool_))
+        for v in (nonempty, propagate, evidence, balanced)
     ):
         raise ValueError("Expected Boolean transfer settings")
+    evidence = evidence or balanced
     if weak.shape[1] <= 16:
         y, observed, prior = read_labels(weak)
         soft = conditional(weak, 0.0, 0.1, 1.0) if propagate else np.zeros_like(y)
@@ -96,11 +106,24 @@ def transfer_start(
         soft = (residual @ delta) / denom if propagate else np.zeros_like(y)
         f, _ = feature_residual(prep, weak, ridge, imputed=soft)
         if evidence:
-            warm = _log_evidence(terms, prep.similarity.diagonal(), ridge, soft, f)
+            coverage = 1.0
+            if balanced and large:
+                rows, coverage = label_coverage(observed)
+            warm = _log_evidence(
+                terms, prep.similarity.diagonal(), ridge, soft, f, coverage=coverage
+            )
         if not evidence or large:
             correction = (((y - prior - f) * known) @ delta) / denom
             additive = prior + 2.0 * f + correction
-            warm = 0.5 * (warm + additive.clip(0, 1)) if evidence else additive
+            if evidence:
+                # Keep a fraction of the conditional signal even where
+                # the additive correction would have clipped to zero.
+                lower = 0.0
+                if balanced:
+                    lower = 0.5 * warm + np.maximum(rows - 0.5, 0.0) * prior
+                warm = 0.5 * (warm + np.clip(additive, lower, 1.0))
+            else:
+                warm = additive
     warm = warm.clip(1.0e-4, 1 - 1.0e-4)
     if nonempty:
         return _row_adjustment(warm, y, observed)
@@ -122,9 +145,11 @@ def fit_transfer(
     noise=None,
     both_kernels=False,
 ):
-    """Fit v3 (default), v4 (evidence=True) or v5 (transfer_options(joint=True)).
+    """Fit v3 (default), v4 (evidence=True), v5 (joint) or v6 (balanced).
 
-    Mark missing labels with NaN. Joint mode implies evidence=True.
+    Mark missing labels with NaN. Pass transfer_options(balanced=True)
+    to enable the v6 warm start and bounded joint update. Both v5 and
+    v6 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
@@ -159,6 +184,7 @@ def fit_transfer(
         nonempty=nonempty,
         propagate=propagate,
         evidence=evidence or o.joint,
+        balanced=o.balanced,
     )
 
     def fit_one(cfg):
