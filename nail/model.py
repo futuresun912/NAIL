@@ -29,6 +29,7 @@ class Options:
     seed: int = 0
     joint: bool = False
     balanced: bool = False
+    support: bool = False
 
     def __post_init__(self):
         if self.mode not in ("paper", "enhanced", "bias") or self.kernel not in (
@@ -37,14 +38,22 @@ class Options:
         ):
             raise ValueError("Unknown mode or kernel")
         if not all(
-            isinstance(v, (bool, np.bool_)) for v in (self.joint, self.balanced)
+            isinstance(v, (bool, np.bool_))
+            for v in (self.joint, self.balanced, self.support)
         ):
-            raise ValueError("joint and balanced must be Boolean")
-        if (self.joint or self.balanced) and self.mode != "enhanced":
-            raise ValueError("joint and balanced require enhanced mode")
+            raise ValueError("joint, balanced and support must be Boolean")
+        if (self.joint or self.balanced or self.support) and self.mode != "enhanced":
+            raise ValueError("joint, balanced and support require enhanced mode")
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
-        if self.joint or self.balanced:
+        if self.joint or self.balanced or self.support:
             variants += ("no_bias_scaling", "no_head_scaling")
+        if self.support:
+            variants += (
+                "constant_bias",
+                "constant_head",
+                "uncapped",
+                "squared_uncapped",
+            )
         if self.variant not in variants:
             raise ValueError("Unknown ablation")
         vals = np.array(
@@ -185,7 +194,7 @@ def weights(J, S, data, o):
         a = np.maximum(J, 1e-12) ** 2
     else:
         scale = np.array([len(x) * np.sqrt(x.shape[1]) for x in data.views])
-        if o.variant == "squared":
+        if o.variant in ("squared", "squared_uncapped"):
             scale = np.array([x.size for x in data.views])
         a = np.maximum(J / scale, 1e-7) ** -2
     R = S.clip(min=0)
@@ -196,8 +205,25 @@ def weights(J, S, data, o):
     return a / a.sum(), beta
 
 
+def support_design(warm, prior, coverage):
+    """Fixed bias basis and positive mapping multipliers for sparse labels."""
+    strength = min(1.0, 4.0 * (1.0 - coverage) ** 2)
+    basis = 1.0 - (8.0 * strength) * warm
+    multipliers = 1.0 + strength * (1.0 / np.sqrt(np.maximum(prior, 1 / 4096)) - 1.0)
+    return basis, multipliers
+
+
 def objective(
-    data, sign, factors, alpha, beta, o, grad=True, offset=None, label_indices=None
+    data,
+    sign,
+    factors,
+    alpha,
+    beta,
+    o,
+    grad=True,
+    offset=None,
+    label_indices=None,
+    bias_basis=None,
 ):
     F, U, b = factors
     J = np.empty(len(data.rows))
@@ -206,7 +232,7 @@ def objective(
         f = F[idx]
         R = f @ U[v] - x
         sq = np.einsum("ij,ij->i", R, R)
-        if o.variant == "squared":
+        if o.variant in ("squared", "squared_uncapped"):
             J[v] = sq.sum()
             if grad:
                 R *= 2 * np.sqrt(alpha[v])
@@ -225,7 +251,7 @@ def objective(
         label_indices = np.flatnonzero(sign)
     y = sign.ravel()[label_indices]
     scores = z.ravel()[label_indices]
-    if o.variant == "squared":
+    if o.variant in ("squared", "squared_uncapped"):
         p = expit(scores)
         err = p - (y > 0)
         label = o.lam * np.dot(err, err)
@@ -249,7 +275,11 @@ def objective(
     gF += D @ U[-1].T
     gU.append(F.T @ D)
     gU = [x + y for x, y in zip(gU, dU)]
-    gb = D.sum(0) if o.mode != "paper" else np.zeros_like(b)
+    # With a fixed basis, the free coefficient changes logits by
+    # basis * delta. The observed loss still uses the unmodified scores.
+    gb = D.sum(0) if bias_basis is None else np.einsum("ij,ij->j", D, bias_basis)
+    if o.mode == "paper":
+        gb = np.zeros_like(b)
     return total, J, S, (gF, gU, gb)
 
 
@@ -275,6 +305,8 @@ def optimize(
             or np.any((warm < 0) | (warm > 1))
         ):
             raise ValueError("Warm start must contain one probability per label entry")
+    if o.support and warm is None:
+        raise ValueError("Use fit_transfer or supply a warm start for support mode")
     sign = (2 * y - 1) * obs
     F, U, b = initialize(data, weak, o, warm, canonical, prior=prior)
     initial_logits = F @ U[-1] + b
@@ -302,12 +334,22 @@ def optimize(
         alpha = reliability / reliability.sum()
     # Use the same large-label regime as the evidence initializer. Scale
     # directions only. The loss and the Armijo derivative use raw gradients.
-    rescale = (o.joint or o.balanced) and len(prior) > 32
+    rescale = (o.joint or o.balanced or o.support) and len(prior) > 32
     bias_limit = None
-    if rescale and o.balanced:
+    basis = head_scale = None
+    if rescale and (o.balanced or o.support):
         # Ignore rows without supervision, including transductive holdouts.
         _, coverage = label_coverage(obs)
-        bias_limit = 0.04 * coverage * np.sqrt(len(prior))
+        if o.variant not in ("uncapped", "squared_uncapped"):
+            bias_limit = 0.04 * coverage * np.sqrt(len(prior))
+        if o.support:
+            basis, head_scale = support_design(warm, prior, coverage)
+            if o.variant == "constant_bias":
+                basis = None
+            if o.variant == "constant_head":
+                head_scale = None
+            if basis is not None and offset is None:
+                offset = np.zeros_like(warm)
     bias_scale = None
     if rescale and o.variant != "no_bias_scaling":
         bias_scale = 1.0 / (prior * (1 - prior))
@@ -316,7 +358,7 @@ def optimize(
     trace = []
     for _ in range(o.iterations):
         base, _J, _S, (gF, gU, gb) = objective(
-            data, sign, (F, U, b), alpha, beta, o, True, offset, label_indices
+            data, sign, (F, U, b), alpha, beta, o, True, offset, label_indices, basis
         )
         # Per-block bounds rescale sample and mapping updates. Center the
         # contrast directions before the step to avoid wasting the bias.
@@ -345,6 +387,8 @@ def optimize(
         if rescale and o.variant != "no_head_scaling":
             # gU[-1] has no constant component after centering.
             du[-1] *= k
+            if head_scale is not None:
+                du[-1] *= head_scale
         for attempt in range(28):
             ft = F - step * df
             ft = simplex(ft) if o.mode == "enhanced" else ft.clip(min=0)
@@ -352,17 +396,21 @@ def optimize(
             label = U[-1] - step * du[-1]
             ut.append(label if o.mode == "enhanced" else label.clip(min=0))
             bt = b - step * db
+            ot = offset
+            if basis is not None:
+                # Together b and the offset apply -step * db * basis.
+                ot = offset - (step * db) * (basis - 1.0)
             dot = np.sum(gF * (ft - F)) + gb @ (bt - b)
             dot += sum(np.sum(g * (v - u)) for g, v, u in zip(gU, ut, U))
             value, j, s, _ = objective(
-                data, sign, (ft, ut, bt), alpha, beta, o, False, offset, label_indices
+                data, sign, (ft, ut, bt), alpha, beta, o, False, ot, label_indices
             )
             if np.isfinite(value) and value <= base + 1e-4 * dot:
                 break
             step *= 0.5
         else:
             raise ArithmeticError("Line search failed")
-        F, U, b = ft, ut, bt
+        F, U, b, offset = ft, ut, bt, ot
         aa, bb = weights(j, s, data, o)
         if reliability is not None and o.variant != "uniform":
             aa *= reliability

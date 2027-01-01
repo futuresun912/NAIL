@@ -1,17 +1,21 @@
 """Observed-only feature preprocessing and optional supervised spectral warm start."""
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.linalg import eigh, solve
 from scipy.spatial.distance import cdist
+
+if TYPE_CHECKING:
+    from .refine import _TwoViews
 
 
 @dataclass
 class Prepared:
     rows: list
     views: list
-    similarity: np.ndarray | None
+    similarity: "np.ndarray | _TwoViews | None"
     n: int
 
 

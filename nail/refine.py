@@ -37,6 +37,8 @@ def _observed_copy(x, ix, dtype):
 
 def _submatrix(a, rows, cols):
     """Gather a dense submatrix from nonnegative, in-range index arrays."""
+    if isinstance(a, _TwoViews):
+        return a.gather(rows, cols)
     if not a.flags.c_contiguous or len(rows) * len(cols) < 65536:
         return a[np.ix_(rows, cols)]
     out = np.empty((len(rows), len(cols)), dtype=a.dtype)
@@ -72,6 +74,39 @@ def _alignment(kernel, labels):
     t = labels @ labels.T
     np.fill_diagonal(t, 0.0)
     return np.vdot(kernel, t) / (np.sqrt(xnorm * np.vdot(t, t)) + 1e-12)
+
+
+class _TwoViews:
+    """Gather and normalize only the blocks used in the two-view Schur solve."""
+
+    def __init__(self, rows, parts, ox, rel):
+        self.blocks = []
+        scale = np.sqrt(ox @ rel)
+        for ix, w, g in zip(rows, rel, parts):
+            lookup = np.full(len(ox), -1, dtype=np.intp)
+            lookup[ix] = np.arange(len(ix))
+            self.blocks.append((lookup, g, w, scale[ix]))
+
+    def gather(self, rows, cols):
+        # Exclusive rows need just one view. Bridge rows may need both.
+        result = None
+        for lookup, block, weight, scale in self.blocks:
+            r, c = lookup[rows], lookup[cols]
+            i, j = np.flatnonzero(r >= 0), np.flatnonzero(c >= 0)
+            if not i.size or not j.size:
+                continue
+            r, c = r[i], c[j]
+            part = _submatrix(block, r, c)
+            part *= weight
+            part /= scale[r, None]
+            part /= scale[c]
+            if result is None and i.size == len(rows) and j.size == len(cols):
+                result = part
+            else:
+                if result is None:
+                    result = np.zeros((len(rows), len(cols)))
+                result[np.ix_(i, j)] += part
+        return result if result is not None else np.zeros((len(rows), len(cols)))
 
 
 def _fuse(rows, parts, ox, rel):
@@ -194,7 +229,7 @@ class ViewBlocks:
     views: list
     parts: list
 
-    def combine(self, weak, *, adaptive=True, sharpen=False):
+    def combine(self, weak, *, adaptive=True, sharpen=False, _compact=False):
         """Recompute weights and a fresh fused kernel for the supplied labels."""
         weak = np.asarray(weak, float)
         n, m = self.ox.shape
@@ -214,14 +249,30 @@ class ViewBlocks:
         if sharpen and m >= 4:
             rel = rel**4
             rel /= rel.sum()
-        kernel = _fuse(self.rows, self.parts, self.ox, rel)
+        fuse = _fuse
+        # Bound the number of supervised bridge rows to guarantee
+        # the block solve path. Larger label sets need a dense diagonal.
+        if (
+            _compact
+            and m == 2
+            and len(prior) <= 16
+            and 10 * np.count_nonzero(self.ox.all(1)) < known.any(1).sum()
+        ):
+            fuse = _TwoViews
+        kernel = fuse(self.rows, self.parts, self.ox, rel)
         return Prepared(self.rows, self.views, kernel, n), rel
 
 
-def prepare_views(xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=False):
-    """Return observed descriptors, a fused row kernel and view weights."""
+def prepare_views(
+    xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=False, _compact=False
+):
+    """Return observed descriptors, a fused row kernel and view weights.
+
+    The private compact flag is reserved for internal ridge fits. Other
+    callers retain a dense similarity matrix supporting arbitrary indexing.
+    """
     blocks = prepare_blocks(xs, ox, width=width, noise=noise)
-    return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen)
+    return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen, _compact=_compact)
 
 
 def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
@@ -259,14 +310,14 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
     if len(bridge) * 10 < len(obs_rows):
         # The two exclusive blocks have no common view, so their
         # cross-kernel is exactly zero. Only the bridge couples them.
-        schur = K[np.ix_(bridge, bridge)] + ridge * np.eye(len(bridge))
+        schur = _submatrix(K, bridge, bridge) + ridge * np.eye(len(bridge))
         rhs = right[bridge].copy()
         solved = []
         for rows in prep.rows:
             ix = np.setdiff1d(rows[seen[rows]], bridge, assume_unique=True)
             if not ix.size:
                 continue
-            B = K[np.ix_(ix, bridge)]
+            B = _submatrix(K, ix, bridge)
             result = ridge_block(ix, np.column_stack([right[ix], B]))
             P, Q = result[:, : y.shape[1]], result[:, y.shape[1] :]
             schur -= B.T @ Q
@@ -275,7 +326,7 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
         shared = np.linalg.solve(schur, rhs) if bridge.size else rhs
         if bridge.size:
             correction[bridge] = right[bridge] - ridge * shared
-            correction[~seen] = K[np.ix_(~seen, bridge)] @ shared
+            correction[~seen] = _submatrix(K, np.flatnonzero(~seen), bridge) @ shared
         for rows, ix, P, Q in solved:
             coef = P - Q @ shared
             correction[ix] = right[ix] - ridge * coef
@@ -397,7 +448,13 @@ def fit_refined(xs, weak, ox, options=None, *, residual=1.0, width=50, noise=Non
         raise ValueError("Use fit() for the paper or bias variants")
     weak = np.asarray(weak, float)
     prep, rel = prepare_views(
-        xs, ox, weak, adaptive=o.variant != "uniform", width=width, noise=noise
+        xs,
+        ox,
+        weak,
+        adaptive=o.variant != "uniform",
+        width=width,
+        noise=noise,
+        _compact=True,
     )
     warm = refined_start(prep, weak, o.ridge)
     return optimize(

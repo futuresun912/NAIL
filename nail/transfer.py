@@ -18,7 +18,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use balanced=True for v6 or joint=True for v5. Both enable evidence."""
+    """Use support=True for v7, balanced=True for v6 or joint=True for v5."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -37,21 +37,34 @@ def _row_adjustment(warm, y, observed):
     return np.minimum(warm, 1.0 - 1.0e-4)
 
 
-def _log_evidence(terms, diagonal, ridge, soft, feature, *, coverage=1.0):
+def _log_evidence(
+    terms, diagonal, ridge, soft, feature, *, coverage=1.0, support=False
+):
     """Combine conditional evidence with a diagonal correction to kernel scores.
 
     The leverage is a regularized proxy, not an exact leave-one-out solve.
     Center the feature multipliers across the transductive sample.
     """
-    y, known, prior, joint, present, _ = terms
+    y, known, prior, joint, present, count = terms
     large = len(prior) > 32
     strength = 4.0 if large else 5.0
     # co[j, i] estimates P(label i positive | label j positive).
     # The diagonal must have zero log-lift even on observed entries.
     co = (joint + strength * prior) / (present + strength)
     np.fill_diagonal(co, prior)
-    positive = np.log(co / prior)
-    negative = np.log1p(-co) - np.log1p(-prior)
+    # For medium label sets, compare conditional probabilities given
+    # opposite target states. Both estimates use jointly observed pairs.
+    reference = prior
+    conditional_odds = support and not large
+    if conditional_odds:
+        reference = (present.T - joint + strength * prior) / (
+            count - present + strength
+        )
+        np.fill_diagonal(reference, prior)
+    positive = np.log(co / reference)
+    negative = np.log1p(-co) - np.log1p(-reference)
+    if conditional_odds:
+        negative *= 0.75
     evidence = (y @ positive.T) / np.maximum(1, y.sum(1, keepdims=True))
     evidence += (known - y) @ negative.T
 
@@ -62,7 +75,8 @@ def _log_evidence(terms, diagonal, ridge, soft, feature, *, coverage=1.0):
     corrected = feature + leverage * (feature - right)
     variance = prior * (1 - prior) + (0.01 * coverage**2 if large else 0.03)
     lift = np.clip(6.0 * corrected / np.sqrt(variance), -8.0, 8.0)
-    center = np.log(np.exp(lift).mean(0))
+    # Limit the influence of a few large lifts on the shared column center.
+    center = np.log(np.exp(lift.clip(-2.0, 2.0) if conditional_odds else lift).mean(0))
     return expit(logit(prior) + evidence + lift - (0.5 if large else 1.0) * center)
 
 
@@ -75,18 +89,21 @@ def transfer_start(
     propagate=True,
     evidence=False,
     balanced=False,
+    support=False,
 ):
     """Estimate missing labels without changing the observed training mask.
 
     The v3 additive correction remains the default. With evidence=True,
     v4 uses covariance compensation up to 16 labels and log evidence above.
+    The v7 support option uses conditional odds for 17–32 labels.
     The v6 balanced option adjusts the evidence blend above 32 labels.
     """
     if not all(
         isinstance(v, (bool, np.bool_))
-        for v in (nonempty, propagate, evidence, balanced)
+        for v in (nonempty, propagate, evidence, balanced, support)
     ):
         raise ValueError("Expected Boolean transfer settings")
+    balanced = balanced or support
     evidence = evidence or balanced
     if weak.shape[1] <= 16:
         y, observed, prior = read_labels(weak)
@@ -110,7 +127,13 @@ def transfer_start(
             if balanced and large:
                 rows, coverage = label_coverage(observed)
             warm = _log_evidence(
-                terms, prep.similarity.diagonal(), ridge, soft, f, coverage=coverage
+                terms,
+                prep.similarity.diagonal(),
+                ridge,
+                soft,
+                f,
+                coverage=coverage,
+                support=support,
             )
         if not evidence or large:
             correction = (((y - prior - f) * known) @ delta) / denom
@@ -145,15 +168,16 @@ def fit_transfer(
     noise=None,
     both_kernels=False,
 ):
-    """Fit v3 (default), v4 (evidence=True), v5 (joint) or v6 (balanced).
+    """Fit v3 (default), v4 (evidence=True), v5 (joint), v6 (balanced) or v7 (support).
 
+    Pass transfer_options(support=True) to request v7.
     Mark missing labels with NaN. Pass transfer_options(balanced=True)
-    to enable the v6 warm start and bounded joint update. Both v5 and
-    v6 imply evidence=True.
+    to enable the v6 warm start and bounded joint update. Versions v5 through
+    v7 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
-    Call model.scores() to include the fixed logit offset.
+    Call model.scores() to include the logit offset, which can change in v7.
 
     With both_kernels=True, override options.kernel and return a dictionary
     keyed by "gaussian" and "linear". The models share preprocessing and
@@ -176,6 +200,7 @@ def fit_transfer(
         width=width,
         noise=noise,
         sharpen=sharpen,
+        _compact=True,
     )
     warm = transfer_start(
         prep,
@@ -185,6 +210,7 @@ def fit_transfer(
         propagate=propagate,
         evidence=evidence or o.joint,
         balanced=o.balanced,
+        support=o.support,
     )
 
     def fit_one(cfg):
