@@ -37,6 +37,10 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % labels with nonempty=true, it scales mu by h^2 for Gaussian kernels
 % and h for linear kernels, h=max(1,min(64,k-1)). model.options retains
 % the requested mu. Missing-label corrections are saved in model.offset.
+% Set opts.mode='cardinality' for v13. After the precision pass it uses
+% the estimated positive count above 32 labels and conditional label
+% associations at 17 to 32 labels with nonempty=true. Both corrections
+% apply only to missing labels.
 % Set opts.nonempty=true only if samples must have at least one positive
 % label. From recall onward it can also affect fully unlabeled rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
@@ -71,7 +75,8 @@ else
     rel = ones(1,m)/m;
 end
 k = max(1,floor(o.subRatio*min([cellfun(@(a) size(a,2),D.X) c])));
-usePrecision = strcmp(o.mode,'precision') && (c>32 || (c>16 && o.nonempty));
+cardinality = strcmp(o.mode,'cardinality');
+usePrecision = (cardinality || strcmp(o.mode,'precision')) && (c>32 || (c>16 && o.nonempty));
 fit = o;
 if usePrecision
     h = max(1,min(64,k-1));
@@ -104,7 +109,7 @@ alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
-context = any(strcmp(o.mode,{'context','calibrated','recall','ranking','precision'}));
+context = any(strcmp(o.mode,{'context','calibrated','recall','ranking','precision','cardinality'}));
 support = (context || strcmp(o.mode,'support')) && c>32;
 balanced = support || (strcmp(o.mode,'balanced') && c>32);
 rescale = balanced || (strcmp(o.mode,'joint') && c>32);
@@ -216,6 +221,9 @@ end
 head = F*U{end}+b;
 if usePrecision
     D.offset = precision_offset(D.offset,head+D.offset,y,Oy);
+    if cardinality
+        D.offset = cardinality_offset(D.offset,head+D.offset,y,Oy,prior);
+    end
 end
 P = sigmoid(head+D.offset);
 model.offset = D.offset;
@@ -227,7 +235,7 @@ end
 function offset = precision_offset(offset,z,y,known)
 % Use the fitted logits including v11's rare-label shift. Only missing
 % labels compete, and all comparisons use the same unmodified scores.
-[n,c] = size(z);
+c = size(z,2);
 if c<=32
     rows = ~any(y,2) & sum(~known,2)>=2;
     if ~any(rows), return; end
@@ -251,14 +259,48 @@ excess = zeros(size(scores));
 % Count up to three budget overruns. A strict comparison gives tied
 % candidates equal ranks without forming a label-by-label matrix.
 for j = budget:budget+2
-    rank = j-seen;
-    bound = top((1:n)'+n*(min(width,max(1,rank))-1));
-    bound(rank<=0) = Inf;
-    bound(rank>width) = -Inf;
+    bound = rank_threshold(top,j-seen);
     excess = excess+(scores<bound);
 end
 cost = 0.1*min(1,max(0,1+2*scores)).*excess;
 offset(:,rare) = offset(:,rare)-cost.*~known(:,rare);
+end
+
+function offset = cardinality_offset(offset,z,y,known,prior)
+% Start from the post-precision logits. The shift cannot affect its own
+% inputs, the observed-label loss or any observed predictions.
+c = size(z,2);
+if c<=32
+    % Pass centered evidence through conditional probability differences.
+    % Each source excludes its own label, with five prior observations.
+    mask = double(known);
+    joint = y'*y;
+    present = y'*mask;
+    count = mask'*mask;
+    D = (joint+5*prior)./(present+5)-(present'-joint+5*prior)./(count-present+5);
+    D(1:c+1:end) = 0;
+    evidence = (sigmoid(2.7*z)-prior).*~known;
+    shift = 0.2*(evidence*D).*min(1,max(0,1+2*z));
+else
+    support = sum(y,1);
+    budget = max(1,floor(c*sum(support)/nnz(known)));
+    left = budget-sum(y,2);
+    top = top_missing(z,~known,min(c,budget+1));
+    % Compare only the two boundaries. Equal scores share the same rank.
+    inside = z>=rank_threshold(top,left);
+    outside = z<rank_threshold(top,left+1);
+    boost = 0.10+0.15*(support>=1 & support<=5);
+    shift = inside.*boost-0.50*outside;
+end
+shift(known) = 0;
+offset = offset+shift;
+end
+
+function bound = rank_threshold(top,rank)
+[n,width] = size(top);
+bound = top((1:n)'+n*(min(width,max(1,rank))-1));
+bound(rank<=0) = Inf;
+bound(rank>width) = -Inf;
 end
 
 function top = top_missing(z,missing,width)
@@ -503,9 +545,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking','precision'}));
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking','precision','cardinality'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated, recall, ranking or precision with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated, recall, ranking, precision or cardinality with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
@@ -532,10 +574,10 @@ validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'}
 validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
 validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
 variants = {'full','no_hsic','squared','uniform','bce'};
-if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall','ranking','precision'}))
+if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall','ranking','precision','cardinality'}))
     variants = [variants {'no_bias_scaling','no_head_scaling'}];
 end
-if any(strcmp(o.mode,{'support','context','calibrated','recall','ranking','precision'}))
+if any(strcmp(o.mode,{'support','context','calibrated','recall','ranking','precision','cardinality'}))
     variants = [variants {'constant_bias','constant_head','uncapped','squared_uncapped'}];
 end
 if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ~any(strcmp(o.variant,variants))

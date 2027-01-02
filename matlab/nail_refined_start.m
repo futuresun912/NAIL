@@ -27,7 +27,8 @@ function [views,rows,warm,rel,shift] = nail_refined_start(X,Y,Ox,Oy,opts)
 % a correction for missing rare labels as the optional fifth output.
 % It retains recall propagation. With nonempty and 17 to 32
 % labels it uses visible positives to adjust the final conditional odds.
-% Mode 'precision' uses the same initialization as 'ranking'.
+% Modes 'precision' and 'cardinality' use the same initialization as
+% 'ranking'. The latter fuses the two RBF transforms above 32 labels.
 % In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
@@ -54,7 +55,8 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.ranking=isfield(opts,'mode') && any(strcmpi(opts.mode,{'ranking','precision'}));
+opts.cardinality=isfield(opts,'mode') && strcmpi(opts.mode,'cardinality');
+opts.ranking=opts.cardinality || (isfield(opts,'mode') && any(strcmpi(opts.mode,{'ranking','precision'})));
 opts.recall=opts.ranking || (isfield(opts,'mode') && strcmpi(opts.mode,'recall'));
 opts.calibrated=opts.recall || (isfield(opts,'mode') && strcmpi(opts.mode,'calibrated'));
 opts.context=opts.calibrated || (isfield(opts,'mode') && strcmpi(opts.mode,'context'));
@@ -355,10 +357,17 @@ for v=1:m
     dist=max(d+d'-2*g,0);
     dist(1:numel(ix)+1:end)=0;
     h=exp(-dist/max(mean(dist(:)),1e-8));
+    if o.cardinality && numel(prior)>32
+        % The first kernel has unit diagonal, so its squared distances
+        % are 2*(1-h). Centering preserves them and scaling cancels in
+        % the mean bandwidth. The floor combines the two 1e-8 guards.
+        h=h-1;
+        h=exp(h/max(-mean(h(:)),5e-17));
+    end
     mu=mean(h,1);
     h=h+mean(mu)-mu'-mu;
     h=h/max(mean(diag(h)),1e-8);
-    if o.ranking && numel(prior)>32
+    if o.ranking && ~o.cardinality && numel(prior)>32
         % RBF of distances in the original view kernel's feature space.
         d=diag(h);
         dist=max(d+d'-2*h,0);
