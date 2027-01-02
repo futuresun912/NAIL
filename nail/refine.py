@@ -203,11 +203,34 @@ def _centered_rbf(a):
         tile = dist[i : i + 64]
         tile /= negative_width
         np.exp(tile, out=tile)
-    K = dist
+    return _center_scale(dist)
+
+
+def _composed_rbf(block):
+    """Apply an RBF to distances in a centered view's kernel space.
+
+    Centering does not change pairwise distances, and scaling cancels in
+    the ratio to the mean. Reuse the view Gram product, preserving the
+    original block for conventional fits and subsequent label masks.
+    """
+    d = block.diagonal()
+    dist = np.empty_like(block)
+    for i in range(0, len(d), 64):
+        tile = dist[i : i + 64]
+        np.multiply(block[i : i + 64], -2.0, out=tile)
+        tile += d[i : i + 64, None] + d
+        np.maximum(tile, 0, out=tile)
+    dist /= -max(dist.mean(), 1e-8)
+    np.exp(dist, out=dist)
+    return _center_scale(dist)
+
+
+def _center_scale(K):
+    """Center in place and normalize the average diagonal."""
     mean = K.mean(0)
     adjustment = mean.mean() - mean
     scale = max((np.diag(K) + adjustment - mean).mean(), 1e-8)
-    for i in range(0, len(d), 64):
+    for i in range(0, len(K), 64):
         tile = K[i : i + 64]
         tile += adjustment[i : i + 64, None]
         tile -= mean
@@ -216,7 +239,7 @@ def _centered_rbf(a):
 
 
 def prepare_blocks(
-    xs, ox, width=50, noise=None, *, fourth_root=False, skip_empty=False
+    xs, ox, width=50, noise=None, *, fourth_root=False, skip_empty=False, _compose=False
 ):
     """Compute label-independent view kernels once for a fixed feature mask.
 
@@ -271,6 +294,9 @@ def prepare_blocks(
                 columns = active
                 a = np.take(a, columns, axis=1, mode="clip")
         K = _centered_rbf(a)
+        if _compose:
+            # A single ranking fit can discard each original immediately.
+            K = _composed_rbf(K)
         parts.append(K)
         if wide:
             dim = x.shape[1]
@@ -342,6 +368,7 @@ def prepare_views(
     _compact=False,
     fourth_root=False,
     skip_empty=False,
+    _compose=False,
 ):
     """Return observed descriptors, a fused row kernel and view weights.
 
@@ -349,7 +376,13 @@ def prepare_views(
     callers retain a dense similarity matrix supporting arbitrary indexing.
     """
     blocks = prepare_blocks(
-        xs, ox, width=width, noise=noise, fourth_root=fourth_root, skip_empty=skip_empty
+        xs,
+        ox,
+        width=width,
+        noise=noise,
+        fourth_root=fourth_root,
+        skip_empty=skip_empty,
+        _compose=_compose,
     )
     return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen, _compact=_compact)
 

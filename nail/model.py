@@ -33,10 +33,15 @@ class Options:
     context: bool = False
     calibrated: bool = False
     recall: bool = False
+    ranking: bool = False
+
+    @property
+    def uses_recall(self):
+        return self.recall or self.ranking
 
     @property
     def uses_calibration(self):
-        return self.calibrated or self.recall
+        return self.calibrated or self.uses_recall
 
     @property
     def uses_context(self):
@@ -61,16 +66,17 @@ class Options:
                 self.context,
                 self.calibrated,
                 self.recall,
+                self.ranking,
             )
         ):
             raise ValueError(
-                "joint, balanced, support, context, calibrated and recall must be Boolean"
+                "joint, balanced, support, context, calibrated, recall and ranking must be Boolean"
             )
         if (
             self.joint or self.balanced or self.uses_support
         ) and self.mode != "enhanced":
             raise ValueError(
-                "joint, balanced, support, context, calibrated and recall require enhanced mode"
+                "joint, balanced, support, context, calibrated, recall and ranking require enhanced mode"
             )
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
         if self.joint or self.balanced or self.uses_support:
