@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.special import expit, logit
 
-from .model import Options, label_coverage, optimize
+from .model import Options, initialize, label_coverage, latent_dimension, optimize
 from .refine import (
     ViewBlocks,
     _association,
@@ -22,7 +22,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use ranking=True for v11, recall=True for v10 or calibrated=True for v9."""
+    """Use precision=True for v12, ranking=True for v11 or recall=True for v10."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -370,6 +370,72 @@ def _view_flags(labels, context, calibrated):
     }
 
 
+def _precision_shift(logits, weak, nonempty):
+    """Positive logit penalties based exclusively on unknown-score ranks and observations.
+
+    Above 32 labels the estimated row cardinality is a soft budget. Only
+    rare columns can be penalized and ties receive identical rank. For
+    nonempty medium tasks a small top-two gap signals ambiguity. The
+    linear gate leaves low scores alone and is monotone after subtraction.
+    """
+    n, c = weak.shape
+    penalty = np.zeros_like(logits)
+    if c <= 16 or (c <= 32 and not nonempty):
+        return penalty
+    known = ~np.isnan(weak)
+    positive = weak > 0
+    seen = positive.sum(1)
+    candidates = np.where(known, -np.inf, logits)
+    if c <= 32:
+        rows = (seen == 0) & (known.sum(1) <= c - 2)
+        best = np.partition(candidates[rows], -2, axis=1)[:, -2:]
+        gap = best[:, 1] - best[:, 0]
+        penalty[rows] = (
+            0.1
+            * np.maximum(0.5 - gap, 0)[:, None]
+            * np.clip(1.0 + 2.0 * logits[rows], 0.0, 1.0)
+        )
+    else:
+        rare = positive.sum(0) <= 5
+        if not rare.any():
+            return penalty
+        budget = max(1, c * int(seen.sum()) // int(known.sum()))
+        k = min(c, budget + 2)
+        # Only three boundary comparisons are needed for a capped penalty.
+        candidates.partition(-k, axis=1)
+        top = candidates[:, -k:]
+        top.sort(axis=1)
+        z = logits[:, rare]
+        count = np.zeros(z.shape, dtype=np.uint8)
+        for j in range(budget, budget + 3):
+            rank = j - seen
+            threshold = top[np.arange(n), -np.clip(rank, 1, k)]
+            threshold[rank <= 0] = np.inf
+            threshold[rank > k] = -np.inf
+            count += z < threshold[:, None]
+        penalty[:, rare] = 0.1 * count * np.clip(1.0 + 2.0 * z, 0.0, 1.0)
+    penalty[known] = 0.0
+    return penalty
+
+
+def _precision_options(o, k):
+    """Partially or fully offset HSIC's rank normalization for v12.
+
+    Gaussian kernel entries are bounded. Keep one power of (k-1) in
+    the denominator for unbounded linear kernels. Cap extrapolation to
+    high ranks. The multiplier stays fixed throughout the line search.
+    """
+    h = max(1, min(64, k - 1))
+    return replace(o, mu=o.mu * (h * h if o.kernel == "gaussian" else h))
+
+
+def _check_comparison(o, compare_recall, compare_precision):
+    if o.precision and compare_recall:
+        raise ValueError("For precision=True use compare_precision, not compare_recall")
+    if compare_precision and not o.precision:
+        raise ValueError("compare_precision requires precision=True")
+
+
 def fit_transfer(
     xs,
     weak,
@@ -386,8 +452,17 @@ def fit_transfer(
     both_kernels=False,
     skip_empty=None,
     compare_recall=False,
+    compare_precision=False,
 ):
     """Fit a transfer model with optional evidence and masked-label corrections.
+
+    Pass transfer_options(precision=True) for v12. This extends v11 with
+    a rank-dependent HSIC weight and conservative logit penalties. It
+    applies above 32 labels and at 17–32 labels with nonempty=True.
+    Set compare_precision=True for a dict keyed by "ranking" (v11) and
+    "precision" (v12), optionally with both_kernels=True. They reuse
+    the same feature blocks, ridge fit, warm scores and initial factors.
+    Keep compare_recall=False for this comparison.
 
     Pass transfer_options(ranking=True) for v11. At 17–32 labels with
     nonempty=True it adjusts the final conditional evidence. Above 32 labels
@@ -401,7 +476,7 @@ def fit_transfer(
     nonempty assumption to differ from v9.
     Mark missing labels with NaN. Pass transfer_options(balanced=True)
     to enable the v6 warm start and bounded joint update. Versions v5 through
-    v11 imply evidence=True.
+    v12 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. In ranking mode it also gates the medium-label adjustment.
@@ -422,7 +497,7 @@ def fit_transfer(
     and 17–32 labels the recall start also conditions rows with no
     observed labels.
 
-    With v8–v11 and more than 16 labels, wide views skip zero
+    With v8–v12 and more than 16 labels, wide views skip zero
     columns when they span at least an eighth of the observed matrix.
     Set skip_empty=False to retain the dense multiplication order.
     """
@@ -431,11 +506,20 @@ def fit_transfer(
         raise ValueError("Use fit() for the reference constraints")
     if not all(
         isinstance(v, (bool, np.bool_))
-        for v in (nonempty, propagate, sharpen, evidence, both_kernels, compare_recall)
+        for v in (
+            nonempty,
+            propagate,
+            sharpen,
+            evidence,
+            both_kernels,
+            compare_recall,
+            compare_precision,
+        )
     ):
         raise ValueError("Expected Boolean transfer settings")
     weak = np.asarray(weak, float)
-    compose = o.ranking and weak.ndim == 2 and weak.shape[1] > 32
+    _check_comparison(o, compare_recall, compare_precision)
+    compose = o.uses_ranking and weak.ndim == 2 and weak.shape[1] > 32
     if compose and compare_recall:
         views = prepare_transfer(
             xs, ox, weak.shape[1], o, width=width, noise=noise, skip_empty=skip_empty
@@ -476,6 +560,7 @@ def fit_transfer(
         residual,
         both_kernels,
         compare_recall,
+        compare_precision,
     )
 
 
@@ -490,10 +575,11 @@ def _fit_prepared(
     residual,
     both_kernels,
     compare_recall,
+    compare_precision,
 ):
     if compare_recall and not o.uses_recall:
         raise ValueError("compare_recall requires recall=True or ranking=True")
-    rank_large = o.ranking and weak.shape[1] > 32
+    rank_large = o.uses_ranking and weak.shape[1] > 32
     warm = transfer_start(
         prep,
         weak,
@@ -506,7 +592,7 @@ def _fit_prepared(
         context=o.context,
         calibrated=o.calibrated,
         recall=o.recall,
-        ranking=o.ranking,
+        ranking=o.uses_ranking,
         _consume=True,
         _with_calibrated=compare_recall or rank_large,
     )
@@ -520,22 +606,40 @@ def _fit_prepared(
         shift = _rare_shift(weak, base)
         del base
 
+    shared = None
+    if o.precision and (compare_precision or both_kernels):
+        shared = initialize(prep, weak, o, warm, canonical=True)
+    precision_active = rank_large or (weak.shape[1] > 16 and nonempty)
+
     def fit_start(cfg, initial):
         def fit_one(option):
+            adjust = option.precision and precision_active
+            if adjust:
+                k = latent_dimension(prep, weak.shape[1], option.ratio)
+                option = _precision_options(option, k)
             model = optimize(
                 prep,
                 weak,
                 option,
                 initial,
-                reliability=rel.copy() if both_kernels or compare_recall else rel,
+                reliability=rel.copy()
+                if both_kernels or compare_recall or compare_precision
+                else rel,
                 residual=residual,
                 canonical=True,
+                _initial_factors=shared,
             )
             if shift is not None:
                 target, delta = shift
                 if model.offset is None:
                     model.offset = np.zeros_like(initial)
                 model.offset[:, target] += delta
+            if adjust:
+                logits = model.F @ model.U[-1] + model.b
+                if model.offset is None:
+                    model.offset = np.zeros_like(initial)
+                logits += model.offset
+                model.offset -= _precision_shift(logits, weak, nonempty)
             return model
 
         if both_kernels:
@@ -544,6 +648,10 @@ def _fit_prepared(
             }
         return fit_one(cfg)
 
+    if compare_precision:
+        baseline = fit_start(replace(o, precision=False, ranking=True), warm)
+        current = fit_start(o, warm) if precision_active else deepcopy(baseline)
+        return {"ranking": baseline, "precision": current}
     if compare_recall:
         base, current, *ranked = warm
         if o.ranking and not ranked:
@@ -588,6 +696,7 @@ class TransferViews:
         residual=1.0,
         both_kernels=False,
         compare_recall=False,
+        compare_precision=False,
     ):
         """Recompute weights, ridge fit and optimization for a new label mask."""
         weak = np.asarray(weak, float)
@@ -602,9 +711,11 @@ class TransferViews:
                 evidence,
                 both_kernels,
                 compare_recall,
+                compare_precision,
             )
         ):
             raise ValueError("Expected Boolean transfer settings")
+        _check_comparison(self.options, compare_recall, compare_precision)
         controls = None
         if self.composed is not None and compare_recall:
             # v9/v10 need the unmodified view kernels, even in a joint run.
@@ -637,6 +748,7 @@ class TransferViews:
             residual,
             both_kernels,
             compare_recall and controls is None,
+            compare_precision,
         )
         if controls is not None:
             return {**controls, "ranking": result}
@@ -666,8 +778,11 @@ def prepare_transfer(
     flags = _view_flags(labels, o.context, o.uses_calibration)
     if skip_empty is not None:
         flags["skip_empty"] = skip_empty
-    blocks = prepare_blocks(xs, ox, width=width, noise=noise, **flags)
+    # A v11/v12 comparison uses only composed blocks above 32 labels.
+    blocks = prepare_blocks(
+        xs, ox, width=width, noise=noise, _compose=o.precision and labels > 32, **flags
+    )
     composed = None
-    if o.ranking and labels > 32:
+    if o.ranking and not o.precision and labels > 32:
         composed = replace(blocks, parts=[_composed_rbf(k) for k in blocks.parts])
     return TransferViews(blocks, labels, o, composed)

@@ -206,15 +206,15 @@ def _centered_rbf(a):
     return _center_scale(dist)
 
 
-def _composed_rbf(block):
+def _composed_rbf(block, *, _consume=False):
     """Apply an RBF to distances in a centered view's kernel space.
 
     Centering does not change pairwise distances, and scaling cancels in
-    the ratio to the mean. Reuse the view Gram product, preserving the
-    original block for conventional fits and subsequent label masks.
+    the ratio to the mean. Reuse the view Gram product. Only disposable
+    kernels can be overwritten, and their diagonals must be copied first.
     """
-    d = block.diagonal()
-    dist = np.empty_like(block)
+    d = block.diagonal().copy()
+    dist = block if _consume else np.empty_like(block)
     for i in range(0, len(d), 64):
         tile = dist[i : i + 64]
         np.multiply(block[i : i + 64], -2.0, out=tile)
@@ -296,7 +296,7 @@ def prepare_blocks(
         K = _centered_rbf(a)
         if _compose:
             # A single ranking fit can discard each original immediately.
-            K = _composed_rbf(K)
+            K = _composed_rbf(K, _consume=True)
         parts.append(K)
         if wide:
             dim = x.shape[1]

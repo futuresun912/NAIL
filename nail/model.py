@@ -34,10 +34,15 @@ class Options:
     calibrated: bool = False
     recall: bool = False
     ranking: bool = False
+    precision: bool = False
+
+    @property
+    def uses_ranking(self):
+        return self.ranking or self.precision
 
     @property
     def uses_recall(self):
-        return self.recall or self.ranking
+        return self.recall or self.uses_ranking
 
     @property
     def uses_calibration(self):
@@ -67,16 +72,17 @@ class Options:
                 self.calibrated,
                 self.recall,
                 self.ranking,
+                self.precision,
             )
         ):
             raise ValueError(
-                "joint, balanced, support, context, calibrated, recall and ranking must be Boolean"
+                "joint, balanced, support, context, calibrated, recall, ranking and precision must be Boolean"
             )
         if (
             self.joint or self.balanced or self.uses_support
         ) and self.mode != "enhanced":
             raise ValueError(
-                "joint, balanced, support, context, calibrated, recall and ranking require enhanced mode"
+                "joint, balanced, support, context, calibrated, recall, ranking and precision require enhanced mode"
             )
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
         if self.joint or self.balanced or self.uses_support:
@@ -145,11 +151,16 @@ def simplex(x):
     return out
 
 
+def latent_dimension(data, labels, ratio):
+    width = min([labels] + [x.shape[1] for x in data.views])
+    return max(1, int(ratio * width))
+
+
 def initialize(data, weak, o, warm=None, canonical=False, *, prior=None):
     if prior is None:
         _, _, prior = read_labels(weak)
     n, c = weak.shape
-    k = max(1, int(o.ratio * min([c] + [x.shape[1] for x in data.views])))
+    k = latent_dimension(data, c, o.ratio)
     rng = np.random.default_rng(o.seed)
     if o.mode != "enhanced" or k == 1:
         F = rng.uniform(0.5, 1.5, (n, k))
@@ -332,6 +343,7 @@ def optimize(
     reliability=None,
     residual=0.0,
     canonical=False,
+    _initial_factors=None,
 ):
     """Block-scaled projected gradient with a joint Armijo acceptance test."""
     y, obs, prior = read_labels(weak)
@@ -348,7 +360,12 @@ def optimize(
     if o.uses_support and warm is None:
         raise ValueError("Use fit_transfer or supply a warm start for support mode")
     sign = (2 * y - 1) * obs
-    F, U, b = initialize(data, weak, o, warm, canonical, prior=prior)
+    if _initial_factors is None:
+        F, U, b = initialize(data, weak, o, warm, canonical, prior=prior)
+    else:
+        # Internal paired fits share only the read-only initial point.
+        # Each accepted step allocates its own F, U and b.
+        F, U, b = _initial_factors
     initial_logits = F @ U[-1] + b
     offset = None
     if residual:
