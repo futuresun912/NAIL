@@ -19,6 +19,9 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % Set opts.mode='support' for v7 conditional evidence at 17 to 32 labels
 % and observation-dependent label updates above 32 labels. In this mode
 % model.offset includes the learned adjustment to the initial logits.
+% Set opts.mode='context' for v8. At 17 to 32 labels it propagates
+% conditional probabilities. Above 32 labels it adjusts the evidence
+% blend and strengthens the mapping and bias updates.
 % Set opts.nonempty=true only if samples must have at least one positive
 % label. This opt-in prior affects partially observed all-negative rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
@@ -80,7 +83,8 @@ alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
-support = strcmp(o.mode,'support') && c>32;
+context = strcmp(o.mode,'context');
+support = (context || strcmp(o.mode,'support')) && c>32;
 balanced = support || (strcmp(o.mode,'balanced') && c>32);
 rescale = balanced || (strcmp(o.mode,'joint') && c>32);
 D.design = [];
@@ -103,10 +107,15 @@ if rescale
     if support
         strength = min(1,4*(1-coverage)^2);
         if ~strcmp(o.variant,'constant_bias')
-            D.design = 1-(8*strength)*warm;
+            if context
+                D.design = 1-strength*(0.25+16*warm);
+            else
+                D.design = 1-(8*strength)*warm;
+            end
         end
         if ~strcmp(o.variant,'constant_head')
-            headScale = k*(1+strength*(1./sqrt(max(prior,1/4096))-1));
+            gain = 1+2*context;
+            headScale = k*(1+strength*(gain./sqrt(max(prior,1/4096))-1));
         end
     end
     if strcmp(o.variant,'no_head_scaling'), headScale = 1; end
@@ -415,9 +424,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support'}));
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced or support with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support or context with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
@@ -444,10 +453,10 @@ validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'}
 validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
 validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
 variants = {'full','no_hsic','squared','uniform','bce'};
-if any(strcmp(o.mode,{'joint','balanced','support'}))
+if any(strcmp(o.mode,{'joint','balanced','support','context'}))
     variants = [variants {'no_bias_scaling','no_head_scaling'}];
 end
-if strcmp(o.mode,'support')
+if any(strcmp(o.mode,{'support','context'}))
     variants = [variants {'constant_bias','constant_head','uncapped','squared_uncapped'}];
 end
 if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ~any(strcmp(o.variant,variants))

@@ -14,6 +14,9 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % Mode 'balanced' uses the observed label fractions to adjust both
 % estimates above 32 labels. Mode 'support' also compares positive and
 % negative conditional likelihoods for 17 to 32 labels (v7).
+% Mode 'context' propagates the resulting observed-label evidence and
+% compresses nonnegative histograms for 17 to 32 labels. Above 32 labels
+% it adapts the blend of feature and label evidence to each entry.
 % In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
@@ -40,7 +43,9 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.evidence=isfield(opts,'mode') && any(strcmpi(opts.mode,{'evidence','joint','balanced','support'}));
+opts.context=isfield(opts,'mode') && strcmpi(opts.mode,'context');
+opts.evidence=opts.context || (isfield(opts,'mode') && ...
+    any(strcmpi(opts.mode,{'evidence','joint','balanced','support'})));
 opts.transfer=opts.evidence || (isfield(opts,'mode') && strcmpi(opts.mode,'transfer'));
 if ~isfield(opts,'ridge')
     if opts.transfer, opts.ridge=4; else, opts.ridge=8; end
@@ -78,22 +83,36 @@ function warm=transfer_start(K,y,known,prior,o)
 % Transfer estimates only during initialization. The optimizer's label
 % mask never includes the soft entries.
 c=size(y,2);
+support=o.context || strcmpi(o.mode,'support');
+medium=c>16 && c<=32;
 if c<=16
     [A,d]=conditional_map(y,known,prior,0.1);
     estimate=@(r) condition_rows(A,d,r,known);
 else
-    if c<=32
-        [delta,denom,joint,present,count]=association_map(y,known,prior,6,0.25);
+    if medium && o.context
+        % Only the conditional probabilities are needed in this regime.
+        [joint,present,count]=pair_counts(y,known);
     else
-        [delta,denom,joint,present,count]=association_map(y,known,prior,4,0.05);
+        if medium, shrink=6; reg=0.25; else, shrink=4; reg=0.05; end
+        [delta,denom,joint,present,count]=association_map(y,known,prior,shrink,reg);
+        estimate=@(r) (r*delta)./denom;
     end
-    estimate=@(r) (r*delta)./denom;
+    if o.evidence
+        logits=label_logits(y,known,prior,joint,present,count,support && medium);
+    end
 end
 seen=any(known,2);
 residual=(y-prior).*known;
 rhs=residual(seen,:);
 if o.propagate
-    soft=estimate(residual).*(1-known);
+    if medium && o.context
+        % Propagate bounded residuals on missing entries only. Reuse the
+        % original log odds below when combining them with the ridge fit.
+        raw=adjust_scores(1./(1+exp(-logits)),seen,y,known,o.nonempty);
+        soft=min(0.2,max(-0.2,raw-prior)).*(1-known);
+    else
+        soft=estimate(residual).*(1-known);
+    end
     rhs=rhs+soft(seen,:);
 end
 G=K(seen,seen);
@@ -108,15 +127,14 @@ if c<=16
     if o.evidence, correction=1.1*correction; end
     warm=prior+1.5*f+correction;
 elseif o.evidence
-    support=strcmpi(o.mode,'support');
     balanced=c>32 && (support || strcmpi(o.mode,'balanced'));
     coverage=1;
     if balanced
         visible=mean(known,2);
         coverage=mean(visible(seen));
     end
-    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,y,known,prior, ...
-        joint,present,count,coverage,support && c<=32);
+    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,prior, ...
+        logits,coverage,support && medium);
     if c>32
         linear=min(1,max(0,prior+2*f+estimate((y-prior-f).*known)));
         if balanced
@@ -124,13 +142,23 @@ elseif o.evidence
             % observed rows receive the additional prior contribution.
             linear=max(linear,0.5*warm+max(visible-0.5,0).*prior);
         end
-        warm=0.5*(warm+linear);
+        if o.context
+            % Reduce the influence of a small additive correction when
+            % both estimates assign little probability to the label.
+            warm=warm+min(0.5,warm+linear).*(linear-warm);
+        else
+            warm=0.5*(warm+linear);
+        end
     end
 else
     warm=prior+2*f+estimate((y-prior-f).*known);
 end
+warm=adjust_scores(warm,seen,y,known,o.nonempty);
+end
+
+function warm=adjust_scores(warm,seen,y,known,nonempty)
 warm=min(1-1e-4,max(1e-4,warm));
-if o.nonempty
+if nonempty
     % Approximate conditioning on at least one missing positive, restricted
     % to partially labeled rows without any observed positive.
     rows=seen & ~all(known,2) & ~any(y,2);
@@ -145,16 +173,11 @@ if o.nonempty
 end
 end
 
-function warm=evidence_scores(d,ridge,f,rhs,seen,y,known,prior, ...
-        joint,present,count,coverage,contrast)
+function logits=label_logits(y,known,prior,joint,present,count,contrast)
 % Use each target's co-occurrence counts with visible positive and
 % negative labels. The diagonal contributes zero log evidence.
 c=size(y,2);
-if c<=32
-    shrink=5; offset=0.03; center=1;
-else
-    shrink=4; offset=0.01*coverage^2; center=0.5;
-end
+if c<=32, shrink=5; else, shrink=4; end
 co=(joint+shrink*prior)./(present+shrink);
 co(1:c+1:end)=prior;
 if contrast
@@ -168,6 +191,15 @@ else
     neg=log1p(-co')-log1p(-prior');
 end
 evidence=(y*pos)./max(1,sum(y,2))+(known-y)*neg;
+logits=log(prior./(1-prior))+evidence;
+end
+
+function warm=evidence_scores(d,ridge,f,rhs,seen,prior,logits,coverage,contrast)
+if numel(prior)<=32
+    offset=0.03; center=1;
+else
+    offset=0.01*coverage^2; center=0.5;
+end
 % Diagonal approximation using the same right-hand side as the ridge
 % solve. Rows excluded from that solve have no self influence.
 leverage=d(seen)./(d(seen)+ridge+0.5);
@@ -176,7 +208,7 @@ feature=min(8,max(-8,f.*(6./sqrt(prior.*(1-prior)+offset))));
 % Limit extreme rows' influence on the column center only.
 baseline=feature;
 if contrast, baseline=min(2,max(-2,baseline)); end
-logits=log(prior./(1-prior))+evidence+feature-center*log(mean(exp(baseline),1));
+logits=logits+feature-center*log(mean(exp(baseline),1));
 warm=1./(1+exp(-logits));
 end
 
@@ -206,10 +238,24 @@ for v=1:m
         error('NAIL:View','Nonfinite observed entries in view %d.',v);
     end
     if (wide || m>=4) && min(a(:))>=0
+        if o.context && numel(prior)>16 && numel(prior)<=32
+            a=sqrt(a);
+        end
         a=sqrt(a./max(sum(a,2),1e-12));
         a=a-mean(a,1);
     else
         a=max(-4,min(4,standardize(a)));
+    end
+    % Discard exactly zero columns for the Gram product and projection.
+    % Preserve descriptor indices to keep the original projection signs.
+    width=size(a,2);
+    columns=[];
+    if o.context && wide && numel(prior)>16
+        active=find(any(a,1));
+        if ~isempty(active) && 8*numel(active)<=7*width
+            columns=active;
+            a=a(:,columns);
+        end
     end
     g=double(a*a');
     d=diag(g);
@@ -222,7 +268,7 @@ for v=1:m
     if o.adaptive, align(v)=alignment(h,target(ix,:)); end
     parts{v}=h;
     if wide
-        a=project(a,min(o.maxDim,size(a,2)));
+        a=project(a,min(o.maxDim,width),columns);
     end
     views{v}=0.5+max(-3,min(3,standardize(a)))/6;
 end
@@ -276,9 +322,9 @@ t(1:size(t,1)+1:end)=0;
 value=(h(:)'*t(:))/(sqrt(energy*(t(:)'*t(:)))+1e-12);
 end
 
-function b=project(a,h)
+function b=project(a,h,columns)
 % Deterministic signed projection. No random state or missing rows required.
-j=(1:size(a,2))';
+if isempty(columns), j=(1:size(a,2))'; else, j=columns(:); end
 v=1:h;
 signs=sign(sin(j*(v*1.61803398875+0.37)+j.^2*0.13579+v.^2*0.31831));
 b=double(a*(single(signs)/single(sqrt(h))));
@@ -303,6 +349,14 @@ end
 
 function [delta,denom,joint,present,count]=association_map(y,known,prior,shrink,reg)
 % Shrink the positive-versus-negative differences to the column priors.
+[joint,present,count]=pair_counts(y,known);
+delta=(joint+shrink*prior)./(present+shrink) ...
+    -(present'-joint+shrink*prior)./(count-present+shrink);
+delta(1:size(y,2)+1:end)=0;
+denom=1+reg*(known*abs(delta));
+end
+
+function [joint,present,count]=pair_counts(y,known)
 % Binary counts are exact in single precision through 2^24 rows.
 % Fully unlabeled rows contribute zero. Keep smoothing in double precision.
 if size(y,2)>32 && size(y,1)<=2^24 && ~issparse(known)
@@ -317,10 +371,6 @@ else
     present=y'*known;
     count=known'*known;
 end
-delta=(joint+shrink*prior)./(present+shrink) ...
-    -(present'-joint+shrink*prior)./(count-present+shrink);
-delta(1:size(y,2)+1:end)=0;
-denom=1+reg*(known*abs(delta));
 end
 
 function z=conditional(y,known,prior,f,shrink,sub)
