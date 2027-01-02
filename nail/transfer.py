@@ -1,16 +1,18 @@
 """Two passes of conditional label estimation around one masked kernel solve."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.special import expit, logit
 
-from .model import label_coverage, optimize
+from .model import Options, label_coverage, optimize
 from .refine import (
+    ViewBlocks,
     _association,
     conditional,
     estimates,
     feature_residual,
+    prepare_blocks,
     prepare_views,
     refined_options,
 )
@@ -18,7 +20,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use context=True for v8, support=True for v7 or balanced=True for v6."""
+    """Use calibrated=True for v9, context=True for v8 or support=True for v7."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -37,11 +39,11 @@ def _row_adjustment(warm, y, observed):
     return np.minimum(warm, 1.0 - 1.0e-4)
 
 
-def _label_evidence(terms, support):
+def _label_evidence(terms, support, *, calibrated=False):
     """Log likelihood contributions from visible positive and negative labels."""
     y, known, prior, joint, present, count = terms
     large = len(prior) > 32
-    strength = 4.0 if large else 5.0
+    strength = 4.0 if large else (1.0 if calibrated else 5.0)
     # co[j, i] estimates P(label i positive | label j positive).
     # The diagonal must have zero log-lift even on observed entries.
     co = (joint + strength * prior) / (present + strength)
@@ -65,6 +67,18 @@ def _label_evidence(terms, support):
     return evidence
 
 
+def _adjust_mass(logits, known, prior):
+    """Shrink predicted positive counts toward the prior on missing entries.
+
+    One shared shift preserves within-row ranking. Flooring both counts
+    makes the correction zero on fully observed rows.
+    """
+    missing = 1.0 - known
+    expected = np.maximum((missing * prior).sum(1, keepdims=True), 0.2)
+    predicted = np.maximum((missing * expit(logits)).sum(1, keepdims=True), 0.2)
+    return logits - 0.5 * np.log(predicted / expected)
+
+
 def _log_evidence(
     terms,
     diagonal,
@@ -75,6 +89,7 @@ def _log_evidence(
     coverage=1.0,
     support=False,
     label_evidence=None,
+    calibrated=False,
 ):
     """Combine conditional evidence with a diagonal correction to kernel scores.
 
@@ -85,7 +100,9 @@ def _log_evidence(
     large = len(prior) > 32
     conditional_odds = support and not large
     evidence = (
-        _label_evidence(terms, support) if label_evidence is None else label_evidence
+        _label_evidence(terms, support, calibrated=calibrated)
+        if label_evidence is None
+        else label_evidence
     )
 
     # Remove the approximate contribution of the row's own target, including
@@ -97,7 +114,10 @@ def _log_evidence(
     lift = np.clip(6.0 * corrected / np.sqrt(variance), -8.0, 8.0)
     # Limit the influence of a few large lifts on the shared column center.
     center = np.log(np.exp(lift.clip(-2.0, 2.0) if conditional_odds else lift).mean(0))
-    return expit(logit(prior) + evidence + lift - (0.5 if large else 1.0) * center)
+    logits = logit(prior) + evidence + lift - (0.5 if large else 1.0) * center
+    if calibrated and not large:
+        logits = _adjust_mass(logits, known, prior)
+    return expit(logits)
 
 
 def transfer_start(
@@ -111,11 +131,16 @@ def transfer_start(
     balanced=False,
     support=False,
     context=False,
+    calibrated=False,
+    adjust_mass=True,
 ):
     """Estimate missing labels without changing the observed training mask.
 
     The v3 additive correction remains the default. With evidence=True,
     v4 uses covariance compensation up to 16 labels and log evidence above.
+    In v9, calibrated adjusts the final row mass at 17–32 labels and
+    uses a fixed blend for fully unlabeled rows above 32 labels.
+    Use adjust_mass=False to isolate the v9 conditional smoothing control.
     The v8 context option transfers bounded conditional probabilities
     at 17–32 labels and gates the additive correction for larger sets.
     The v7 support option uses conditional odds for 17–32 labels.
@@ -123,9 +148,19 @@ def transfer_start(
     """
     if not all(
         isinstance(v, (bool, np.bool_))
-        for v in (nonempty, propagate, evidence, balanced, support, context)
+        for v in (
+            nonempty,
+            propagate,
+            evidence,
+            balanced,
+            support,
+            context,
+            calibrated,
+            adjust_mass,
+        )
     ):
         raise ValueError("Expected Boolean transfer settings")
+    context = context or calibrated
     support = support or context
     balanced = balanced or support
     evidence = evidence or balanced
@@ -144,7 +179,7 @@ def transfer_start(
         if context and not large:
             # Reuse the same likelihood ratios for imputation and for the
             # final update. The observed right-hand sides never change.
-            label_evidence = _label_evidence(terms, support=True)
+            label_evidence = _label_evidence(terms, support=True, calibrated=calibrated)
             if propagate:
                 post = expit(logit(prior) + label_evidence).clip(1e-4, 1 - 1e-4)
                 if nonempty:
@@ -174,6 +209,7 @@ def transfer_start(
                 coverage=coverage,
                 support=support,
                 label_evidence=label_evidence,
+                calibrated=calibrated and adjust_mass,
             )
         if not evidence or large:
             correction = (((y - prior - f) * known) @ delta) / denom
@@ -189,6 +225,10 @@ def transfer_start(
                     # Near zero, a small absolute error in the additive term
                     # can dominate the ordering of rare labels.
                     blend = np.minimum(0.5, warm + additive)
+                    if calibrated:
+                        # Without visible labels there is no within-row
+                        # evidence to justify confidence-dependent mixing.
+                        blend[rows[:, 0] == 0] = 0.25
                     warm = warm + blend * (additive - warm)
                 else:
                     warm = 0.5 * (warm + additive)
@@ -200,12 +240,18 @@ def transfer_start(
     return warm
 
 
-def histogram_options(weak, context):
+def histogram_options(weak, context, calibrated=False):
     """Preprocessing flags shared by fitting and the matched controls."""
     labels = weak.shape[1] if weak.ndim == 2 else 0
+    return _view_flags(labels, context, calibrated)
+
+
+def _view_flags(labels, context, calibrated):
     return {
-        "fourth_root": context and 16 < labels <= 32,
-        "skip_empty": context and labels > 16,
+        "fourth_root": (context or calibrated)
+        and labels > 16
+        and (calibrated or labels <= 32),
+        "skip_empty": (context or calibrated) and labels > 16,
     }
 
 
@@ -225,22 +271,22 @@ def fit_transfer(
     both_kernels=False,
     skip_empty=None,
 ):
-    """Fit v3 (default), v4 (evidence=True), v5 (joint), v6 (balanced), v7 (support) or v8 (context).
+    """Fit a transfer model with optional evidence and masked-label corrections.
 
-    Pass transfer_options(context=True) for v8 or support=True for v7.
+    Pass transfer_options(calibrated=True) for v9 or context=True for v8.
     Mark missing labels with NaN. Pass transfer_options(balanced=True)
     to enable the v6 warm start and bounded joint update. Versions v5 through
-    v8 imply evidence=True.
+    v9 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
-    Call model.scores() to include the logit offset, which can change in v7 and v8.
+    Call model.scores() to include the logit offset, which can change in v7 and later.
 
     With both_kernels=True, override options.kernel and return a dictionary
     keyed by "gaussian" and "linear". The models share preprocessing and
     warm scores. Each has independent factors and weights.
 
-    With context=True and more than 16 labels, wide views skip zero
+    With context=True or calibrated=True and more than 16 labels, wide views skip zero
     columns when they span at least an eighth of the observed matrix.
     Set skip_empty=False to retain the dense multiplication order.
     """
@@ -253,7 +299,7 @@ def fit_transfer(
     ):
         raise ValueError("Expected Boolean transfer settings")
     weak = np.asarray(weak, float)
-    flags = histogram_options(weak, o.context)
+    flags = histogram_options(weak, o.context, o.calibrated)
     if skip_empty is not None:
         flags["skip_empty"] = skip_empty
     prep, rel = prepare_views(
@@ -267,6 +313,14 @@ def fit_transfer(
         _compact=True,
         **flags,
     )
+    return _fit_prepared(
+        prep, rel, weak, o, nonempty, propagate, evidence, residual, both_kernels
+    )
+
+
+def _fit_prepared(
+    prep, rel, weak, o, nonempty, propagate, evidence, residual, both_kernels
+):
     warm = transfer_start(
         prep,
         weak,
@@ -277,6 +331,7 @@ def fit_transfer(
         balanced=o.balanced,
         support=o.support,
         context=o.context,
+        calibrated=o.calibrated,
     )
 
     def fit_one(cfg):
@@ -295,3 +350,75 @@ def fit_transfer(
     if both_kernels:
         return {key: fit_one(replace(o, kernel=key)) for key in ("gaussian", "linear")}
     return fit_one(o)
+
+
+@dataclass(frozen=True)
+class TransferViews:
+    """Reusable, label-independent features for a fixed row order and mask."""
+
+    blocks: ViewBlocks
+    labels: int
+    options: Options
+
+    def fit(
+        self,
+        weak,
+        *,
+        nonempty=False,
+        propagate=True,
+        sharpen=True,
+        evidence=False,
+        residual=1.0,
+        both_kernels=False,
+    ):
+        """Recompute weights, ridge fit and optimization for a new label mask."""
+        weak = np.asarray(weak, float)
+        if weak.shape != (len(self.blocks.ox), self.labels):
+            raise ValueError("Labels must match the prepared rows and label count")
+        if not all(
+            isinstance(v, (bool, np.bool_))
+            for v in (nonempty, propagate, sharpen, evidence, both_kernels)
+        ):
+            raise ValueError("Expected Boolean transfer settings")
+        prep, rel = self.blocks.combine(
+            weak,
+            adaptive=self.options.variant != "uniform",
+            sharpen=sharpen,
+            _compact=True,
+        )
+        return _fit_prepared(
+            prep,
+            rel,
+            weak,
+            self.options,
+            nonempty,
+            propagate,
+            evidence,
+            residual,
+            both_kernels,
+        )
+
+
+def prepare_transfer(
+    xs, ox, labels, options=None, *, width=50, noise=None, skip_empty=None
+):
+    """Prepare features once for multiple weak label matrices.
+
+    Rebuild after changing feature values, view mask, ordering or label count.
+    No labels, fitted weights or predictions are retained. For one fit use
+    fit_transfer to release the per-view kernels before optimizing.
+    """
+    if (
+        isinstance(labels, (bool, np.bool_))
+        or not isinstance(labels, (int, np.integer))
+        or labels < 1
+    ):
+        raise ValueError("Expected a positive label count")
+    o = transfer_options() if options is None else options
+    if o.mode != "enhanced":
+        raise ValueError("Use fit() for the reference constraints")
+    flags = _view_flags(labels, o.context, o.calibrated)
+    if skip_empty is not None:
+        flags["skip_empty"] = skip_empty
+    blocks = prepare_blocks(xs, ox, width=width, noise=noise, **flags)
+    return TransferViews(blocks, labels, o)

@@ -109,6 +109,48 @@ class _TwoViews:
         return result if result is not None else np.zeros((len(rows), len(cols)))
 
 
+class _RidgeBlocks:
+    """Store only K[seen,seen], K[~seen,seen] and the original diagonal."""
+
+    def __init__(self, rows, parts, ox, rel, seen):
+        self.seen = seen
+        n = len(ox)
+        size = np.count_nonzero(seen)
+        order = np.r_[np.flatnonzero(seen), np.flatnonzero(~seen)]
+        rank = np.empty(n, dtype=np.intp)
+        rank[order] = np.arange(n)
+        K = np.zeros((n, size))
+        flat = K.ravel()
+        diag = np.zeros(n)
+        for v, (ix, w, g) in enumerate(zip(rows, rel, parts)):
+            diag[ix] += w * g.diagonal()
+            target = np.flatnonzero(seen[ix])
+            if not target.size:
+                continue
+            r = rank[ix]
+            cols = r[target]
+            for i in range(0, len(ix), 128):
+                ids = r[i : i + 128, None] * size + cols
+                weighted = np.take(g[i : i + 128], target, axis=1, mode="clip")
+                weighted *= w
+                if v == 0:
+                    flat[ids] = weighted
+                else:
+                    flat[ids] += weighted
+        scale = np.sqrt(ox @ rel)
+        self._diagonal = diag / scale / scale
+        scale = scale[order]
+        for i in range(0, n, 64):
+            block = K[i : i + 64]
+            block /= scale[i : i + 64, None]
+            block /= scale[:size]
+        self.train = K[:size]
+        self.holdout = K[size:]
+
+    def diagonal(self):
+        return self._diagonal
+
+
 def _fuse(rows, parts, ox, rel):
     """Scatter each observed block into the joint, row-normalized kernel."""
     n = len(ox)
@@ -273,7 +315,7 @@ class ViewBlocks:
             rel /= rel.sum()
         fuse = _fuse
         # Bound the number of supervised bridge rows to guarantee
-        # the block solve path. Larger label sets need a dense diagonal.
+        # the block solve path. The multiview path stores the diagonal separately.
         if (
             _compact
             and m == 2
@@ -281,7 +323,10 @@ class ViewBlocks:
             and 10 * np.count_nonzero(self.ox.all(1)) < known.any(1).sum()
         ):
             fuse = _TwoViews
-        kernel = fuse(self.rows, self.parts, self.ox, rel)
+        if _compact and m > 2 and not known.any(1).all():
+            kernel = _RidgeBlocks(self.rows, self.parts, self.ox, rel, known.any(1))
+        else:
+            kernel = fuse(self.rows, self.parts, self.ox, rel)
         return Prepared(self.rows, self.views, kernel, n), rel
 
 
@@ -328,8 +373,12 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
         right[~obs] = imputed[~obs]
     correction = np.zeros_like(y)
 
+    packed = isinstance(K, _RidgeBlocks)
+    if packed and not np.array_equal(seen, K.seen):
+        raise ValueError("Rebuild the compact kernel when labeled rows change")
+
     def ridge_block(ix, rhs):
-        A = _submatrix(K, ix, ix)
+        A = K.train.copy() if packed else _submatrix(K, ix, ix)
         A.flat[:: len(A) + 1] += ridge
         # The transpose is Fortran-contiguous and can be overwritten in place.
         factor = cho_factor(A.T, lower=True, check_finite=False, overwrite_a=True)
@@ -370,7 +419,8 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
         rhs = right[seen]
         coef = ridge_block(obs_rows, rhs)
         correction[seen] = rhs - ridge * coef
-        correction[~seen] = _submatrix(K, np.flatnonzero(~seen), obs_rows) @ coef
+        test = K.holdout if packed else _submatrix(K, np.flatnonzero(~seen), obs_rows)
+        correction[~seen] = test @ coef
     if imputed is None:
         correction *= seen.sum() / np.maximum(obs.sum(0), 1)
     return correction, prior

@@ -31,10 +31,15 @@ class Options:
     balanced: bool = False
     support: bool = False
     context: bool = False
+    calibrated: bool = False
+
+    @property
+    def uses_context(self):
+        return self.context or self.calibrated
 
     @property
     def uses_support(self):
-        return self.support or self.context
+        return self.support or self.uses_context
 
     def __post_init__(self):
         if self.mode not in ("paper", "enhanced", "bias") or self.kernel not in (
@@ -44,14 +49,22 @@ class Options:
             raise ValueError("Unknown mode or kernel")
         if not all(
             isinstance(v, (bool, np.bool_))
-            for v in (self.joint, self.balanced, self.support, self.context)
+            for v in (
+                self.joint,
+                self.balanced,
+                self.support,
+                self.context,
+                self.calibrated,
+            )
         ):
-            raise ValueError("joint, balanced, support and context must be Boolean")
+            raise ValueError(
+                "joint, balanced, support, context and calibrated must be Boolean"
+            )
         if (
             self.joint or self.balanced or self.uses_support
         ) and self.mode != "enhanced":
             raise ValueError(
-                "joint, balanced, support and context require enhanced mode"
+                "joint, balanced, support, context and calibrated require enhanced mode"
             )
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
         if self.joint or self.balanced or self.uses_support:
@@ -358,7 +371,9 @@ def optimize(
         if o.variant not in ("uncapped", "squared_uncapped"):
             bias_limit = 0.04 * coverage * np.sqrt(len(prior))
         if o.uses_support:
-            basis, head_scale = support_design(warm, prior, coverage, context=o.context)
+            basis, head_scale = support_design(
+                warm, prior, coverage, context=o.uses_context
+            )
             if o.variant == "constant_bias":
                 basis = None
             if o.variant == "constant_head":

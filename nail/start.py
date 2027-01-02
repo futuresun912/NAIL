@@ -8,14 +8,14 @@ from scipy.linalg import eigh, solve
 from scipy.spatial.distance import cdist
 
 if TYPE_CHECKING:
-    from .refine import _TwoViews
+    from .refine import _RidgeBlocks, _TwoViews
 
 
 @dataclass
 class Prepared:
     rows: list
     views: list
-    similarity: "np.ndarray | _TwoViews | None"
+    similarity: "np.ndarray | _TwoViews | _RidgeBlocks | None"
     n: int
 
 
