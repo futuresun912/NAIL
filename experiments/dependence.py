@@ -16,13 +16,16 @@ from nail import optimize, transfer_options
 from nail.data import SIZES, load, split
 from nail.model import hsic
 from nail.refine import prepare_views
-from nail.transfer import transfer_start
+from nail.transfer import histogram_options, transfer_start
 
 
-def compare(t, seed, name, joint=False, balanced=False, support=False):
+def compare(t, seed, name, joint=False, balanced=False, support=False, context=False):
+    support = support or context
     balanced = balanced or support
     weak = t.weak
-    prep, rel = prepare_views(t.raw, t.ox, weak, sharpen=True)
+    prep, rel = prepare_views(
+        t.raw, t.ox, weak, sharpen=True, **histogram_options(weak, context)
+    )
     warm = transfer_start(
         prep,
         weak,
@@ -30,6 +33,7 @@ def compare(t, seed, name, joint=False, balanced=False, support=False):
         evidence=True,
         balanced=balanced,
         support=support,
+        context=context,
     )
     for kernel in ("gaussian", "linear"):
         cfg = transfer_options(
@@ -38,6 +42,7 @@ def compare(t, seed, name, joint=False, balanced=False, support=False):
             joint=joint or balanced,
             balanced=balanced,
             support=support,
+            context=context,
         )
         row = {"dataset": name, "seed": seed, "kernel": kernel}
         scores = {}
@@ -86,9 +91,10 @@ def main():
     modes = cli.add_mutually_exclusive_group()
     modes.add_argument("--joint", action="store_true", help="Run v5 instead of v4")
     modes.add_argument("--balanced", action="store_true", help="Run v6 instead of v4")
+    modes.add_argument("--context", action="store_true", help="Run v8")
     modes.add_argument("--support", action="store_true", help="Run v7 instead of v4")
     args = cli.parse_args()
-    mode = method_name(args.joint, args.balanced, args.support)
+    mode = method_name(args.joint, args.balanced, args.support, args.context)
     if args.out is None:
         args.out = Path("runs") / mode
     args.out.mkdir(parents=True, exist_ok=True)
@@ -99,7 +105,11 @@ def main():
             t = split(
                 data, seed, limit=2000 if name in ("corel5k", "pascal07") else None
             )
-            rows.extend(compare(t, seed, name, args.joint, args.balanced, args.support))
+            rows.extend(
+                compare(
+                    t, seed, name, args.joint, args.balanced, args.support, args.context
+                )
+            )
             print(name, seed, flush=True)
     write(args.out / "dependence_trials.csv", rows)
     write(args.out / f"{mode}_dependence.csv", list(summarize(rows)))

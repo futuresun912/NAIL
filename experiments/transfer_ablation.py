@@ -15,19 +15,32 @@ from experiments.transfer import FIELDS, score
 from nail import fit_refined, optimize, refined_options, transfer_options
 from nail.data import SIZES, load, split
 from nail.refine import prepare_blocks
-from nail.transfer import transfer_start
+from nail.transfer import histogram_options, transfer_start
 
 
 def cases(
-    t, seed, name, noisy, evidence=False, joint=False, balanced=False, support=False
+    t,
+    seed,
+    name,
+    noisy,
+    evidence=False,
+    joint=False,
+    balanced=False,
+    support=False,
+    context=False,
 ):
+    support = support or context
     balanced = balanced or support
     evidence = evidence or joint or balanced
     nonempty = name == "pascal07"
     noise = 10000 + seed if noisy else None
     weak = t.weak
     opt = transfer_options(
-        seed=seed, joint=joint or balanced, balanced=balanced, support=support
+        seed=seed,
+        joint=joint or balanced,
+        balanced=balanced,
+        support=support,
+        context=context,
     )
     if noisy and not evidence:
         yield (
@@ -36,13 +49,15 @@ def cases(
                 t.raw, weak, t.ox, refined_options(seed=seed), noise=noise
             ).scores(),
         )
-    blocks = prepare_blocks(t.raw, t.ox, noise=noise)
+    flags = histogram_options(weak, context)
+    blocks = prepare_blocks(t.raw, t.ox, noise=noise, **flags)
     prep, rel = blocks.combine(weak, sharpen=True)
     init = {
         "nonempty": nonempty,
         "evidence": evidence,
         "balanced": balanced,
         "support": support,
+        "context": context,
     }
     warm = transfer_start(prep, weak, opt.ridge, **init)
 
@@ -51,7 +66,53 @@ def cases(
             prep, weak, o, start, reliability=rel, residual=1.0, canonical=True
         ).scores()
 
-    if noisy and balanced:
+    if context:
+        if 16 < weak.shape[1] <= 32:
+            # Cross both embeddings and propagation rules. Recompute
+            # alignment and the ridge solve when the features change.
+            old_prep, old_rel = prepare_blocks(t.raw, t.ox, noise=noise).combine(
+                weak, sharpen=True
+            )
+            original = transfer_start(
+                old_prep, weak, opt.ridge, support=True, nonempty=nonempty
+            )
+            conditional = transfer_start(old_prep, weak, opt.ridge, **init)
+            for label, w in [("v7", original), ("conditional_only", conditional)]:
+                yield (
+                    label,
+                    optimize(
+                        old_prep,
+                        weak,
+                        opt,
+                        w,
+                        reliability=old_rel,
+                        residual=1.0,
+                        canonical=True,
+                    ).scores(),
+                )
+            yield (
+                "embedding_only",
+                fit(
+                    opt,
+                    transfer_start(
+                        prep, weak, opt.ridge, support=True, nonempty=nonempty
+                    ),
+                ),
+            )
+        elif weak.shape[1] > 32:
+            old_warm = transfer_start(
+                prep, weak, opt.ridge, support=True, nonempty=nonempty
+            )
+            old = replace(opt, context=False)
+            yield "v7", fit(old, old_warm)
+            yield "v7_start", fit(opt, old_warm)
+            yield "v7_update", fit(old)
+        else:
+            old_warm = transfer_start(
+                prep, weak, opt.ridge, support=True, nonempty=nonempty
+            )
+            yield "v7", fit(replace(opt, context=False), old_warm)
+    elif noisy and balanced:
         # Rebuild the prior release's initializer on the identical noisy views.
         old = transfer_options(seed=seed, joint=True, balanced=support)
         old_warm = transfer_start(
@@ -110,11 +171,12 @@ def main():
     modes.add_argument("--evidence", action="store_true", help="Run v4 ablations")
     modes.add_argument("--joint", action="store_true", help="Run v5 ablations")
     modes.add_argument("--balanced", action="store_true", help="Run v6 ablations")
+    modes.add_argument("--context", action="store_true", help="Run v8")
     modes.add_argument("--support", action="store_true", help="Run v7 ablations")
     args = cli.parse_args()
     mode = (
-        method_name(args.joint, args.balanced, args.support)
-        if args.evidence or args.joint or args.balanced or args.support
+        method_name(args.joint, args.balanced, args.support, args.context)
+        if args.evidence or args.joint or args.balanced or args.support or args.context
         else "transfer"
     )
     if args.out is None:
@@ -138,6 +200,7 @@ def main():
                     args.joint,
                     args.balanced,
                     args.support,
+                    args.context,
                 ):
                     for task, mask in [("hidden", t.hidden), ("holdout", t.holdout)]:
                         results.append(

@@ -1,8 +1,8 @@
 """Corel5k linear-HSIC ablations at five levels of label missingness.
 
-Use --evidence for v4, --joint for v5, --balanced for v6 or --support for v7.
-Each reports the mean and
-sample deviation. Deltas and strict wins compare full against that variant.
+Use --evidence for v4, --joint for v5, --balanced for v6, --support for v7
+or --context for v8. Each reports the mean and sample deviation.
+Deltas and strict wins compare full against that variant.
 """
 
 import argparse
@@ -30,8 +30,18 @@ VARIANTS = ("full", "squared", "no_hsic", "bce", "uniform")
 CONTROLS = ("v4", "no_bias_scaling", "no_head_scaling")
 
 
-def variants(joint, balanced=False, support=False):
+def variants(joint, balanced=False, support=False, context=False):
     # Compute the nonadaptive kernel last.
+    if context:
+        return (
+            *VARIANTS[:-1],
+            "uncapped",
+            "squared_uncapped",
+            "v7",
+            "v7_update",
+            "v7_start",
+            "uniform",
+        )
     if support:
         return (
             *VARIANTS[:-1],
@@ -74,7 +84,9 @@ def evaluate(t, seed):
         yield dict(seed=seed, variant=variant, **metrics(t.y, p, t.hidden))
 
 
-def evaluate_evidence(t, seed, blocks, joint=False, balanced=False, support=False):
+def evaluate_evidence(
+    t, seed, blocks, joint=False, balanced=False, support=False, context=False
+):
     weak, mask = t.weak, t.hidden
     controls = {
         "v4": "full",
@@ -83,7 +95,11 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False, support=Fals
         "uncapped": "full",
         "squared_uncapped": "squared",
     }
-    if support:
+    if context:
+        if weak.shape[1] <= 32:
+            raise ValueError("The v8 sweep requires more than 32 labels")
+        controls = {"v7": "full", "v7_update": "full", "v7_start": "full"}
+    elif support:
         # The two releases share exactly the same Corel5k warm start.
         if weak.shape[1] <= 32:
             raise ValueError("The v7 sweep requires more than 32 labels")
@@ -91,7 +107,7 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False, support=Fals
 
     def record(label, p):
         row = dict(seed=seed, variant=label, **score(t, p, mask))
-        if support:
+        if support or context:
             rare = next(
                 (g for g in by_support(weak, t.y, p, mask) if g["support"] == "0-5"), {}
             )
@@ -99,29 +115,46 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False, support=Fals
                 row["rare_" + metric] = rare.get(metric, "")
         return row
 
-    for variant in variants(joint, balanced, support):
-        cfg = transfer_options(
-            seed=seed,
-            kernel="linear",
-            variant=controls.get(variant, variant),
-            joint=(joint or balanced) and variant != "v4",
-            balanced=support or (balanced and variant not in controls),
-            support=support and variant not in controls,
-        )
-        # Refit the uniform kernel. The v6 sweep also needs a v5 start.
+    starts = {}
+    initials = {}
+    for variant in variants(joint, balanced, support, context):
+        if context:
+            # Cross the two initializers with both update rules. The unchanged
+            # v7 optimizer must receive support=True and context=False.
+            old_update = variant in ("v7", "v7_update")
+            cfg = transfer_options(
+                seed=seed,
+                kernel="linear",
+                variant=controls.get(variant, variant),
+                support=old_update,
+                context=not old_update,
+            )
+            start = "v7" if variant in ("v7", "v7_start") else "full"
+        else:
+            cfg = transfer_options(
+                seed=seed,
+                kernel="linear",
+                variant=controls.get(variant, variant),
+                joint=(joint or balanced) and variant != "v4",
+                balanced=support or (balanced and variant not in controls),
+                support=support and variant not in controls,
+            )
+            start = "v5" if variant in ("v5", "v5_squared") else "full"
         if variant in ("full", "uniform"):
             prep, rel = blocks.combine(
                 weak, adaptive=variant != "uniform", sharpen=True
             )
-        if variant in ("full", "uniform", "v5"):
-            warm = transfer_start(
-                prep,
-                weak,
-                cfg.ridge,
-                evidence=True,
-                balanced=balanced and variant != "v5",
-                support=support,
+            start = variant
+        if start not in starts:
+            flags = (
+                {"support": start == "v7", "context": start != "v7"}
+                if context
+                else {"balanced": balanced and start != "v5", "support": support}
             )
+            starts[start] = transfer_start(
+                prep, weak, cfg.ridge, evidence=True, **flags
+            )
+        warm = starts[start]
         model = optimize(
             prep, weak, cfg, warm, reliability=rel, residual=1.0, canonical=True
         )
@@ -130,18 +163,18 @@ def evaluate_evidence(t, seed, blocks, joint=False, balanced=False, support=Fals
             or (model.trace[:, 1] > model.trace[:, 0] + 1.0e-10).any()
         ):
             raise ValueError("Failed descent check")
-        if variant in ("full", "v5"):
-            initial = model.initial
-        elif variant != "uniform":
-            np.testing.assert_array_equal(model.initial, initial)
+        if variant == start:
+            initials[start] = model.initial
+        else:
+            np.testing.assert_array_equal(model.initial, initials[start])
         yield record(variant, model.scores())
         if variant == "full":
             yield record("start", model.initial)
 
 
-def summarize(rows, seeds, joint=False, balanced=False, support=False):
+def summarize(rows, seeds, joint=False, balanced=False, support=False, context=False):
     by_key = {(r["missing_pct"], r["variant"], r["seed"]): r for r in rows}
-    methods = (*variants(joint, balanced, support), "start")
+    methods = (*variants(joint, balanced, support, context), "start")
     expected = {(r, v, s) for r in RATES for v in methods for s in seeds}
     if len(by_key) != len(rows) or set(by_key) != expected:
         raise ValueError("Incomplete or duplicated sweep")
@@ -188,10 +221,14 @@ def main():
     modes.add_argument(
         "--support", action="store_true", help="Run v7 with bias and mapping controls"
     )
+    modes.add_argument(
+        "--context", action="store_true", help="Cross the v7 and v8 starts and updates"
+    )
     modes.add_argument("--evidence", action="store_true", help="Run the v4 sweep")
     args = cli.parse_args()
-    extended = args.evidence or args.joint or args.balanced or args.support
-    mode = method_name(args.joint, args.balanced, args.support)
+    flags = (args.joint, args.balanced, args.support, args.context)
+    extended = args.evidence or any(flags)
+    mode = method_name(*flags)
     if extended and len(set(args.seeds)) != len(args.seeds):
         cli.error("Use distinct seeds for paired comparisons")
     if args.out is None:
@@ -219,9 +256,7 @@ def main():
                     np.testing.assert_array_equal(t.ids, ids)
                     np.testing.assert_array_equal(t.ox, ox)
                     np.testing.assert_array_equal(t.train, train)
-                runs = evaluate_evidence(
-                    t, seed, blocks, args.joint, args.balanced, args.support
-                )
+                runs = evaluate_evidence(t, seed, blocks, *flags)
             else:
                 runs = evaluate(t, seed)
             results.extend(dict(missing_pct=rate, **r) for r in runs)
@@ -236,7 +271,7 @@ def main():
     if extended:
         write(
             args.out / f"{mode}_sweep.csv",
-            summarize(trials, args.seeds, args.joint, args.balanced, args.support),
+            summarize(trials, args.seeds, *flags),
         )
 
 

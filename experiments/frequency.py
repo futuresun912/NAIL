@@ -49,14 +49,15 @@ def by_support(weak, y, scores, mask):
         }
 
 
-def run(root, balanced=False, support=False):
+def run(root, balanced=False, support=False, context=False):
     xs, y = load("corel5k")
     data = [x[:, :0] for x in xs], y
     del xs
     rows = []
     groups = defaultdict(list)
-    models = ("start", *versions(joint=True, balanced=balanced, support=support))
-    for seed in defaults(joint=True, balanced=balanced, support=support):
+    flags = (True, balanced, support, context)
+    models = ("start", *versions(*flags))
+    for seed in defaults(*flags):
         t = split(data, seed, limit=2000)
         with np.load(root / f"corel5k_{seed:03}.npz") as z:
             for key in MASKS:
@@ -76,7 +77,7 @@ def run(root, balanced=False, support=False):
             dict(task=task, support=group, model=model, n=len(items), **values)
         )
     write(root / "frequency_trials.csv", rows)
-    mode = method_name(joint=True, balanced=balanced, support=support)
+    mode = method_name(*flags)
     write(root / f"{mode}_frequency.csv", summary)
 
 
@@ -85,11 +86,14 @@ if __name__ == "__main__":
     cli.add_argument("--root", type=Path)
     versions_cli = cli.add_mutually_exclusive_group()
     versions_cli.add_argument(
+        "--context", action="store_true", help="Compare v8 with v7"
+    )
+    versions_cli.add_argument(
         "--support", action="store_true", help="Compare v7 with v6"
     )
     versions_cli.add_argument(
         "--balanced", action="store_true", help="Compare v6 with v5"
     )
     args = cli.parse_args()
-    mode = method_name(joint=True, balanced=args.balanced, support=args.support)
-    run(args.root or Path("runs") / mode, args.balanced, args.support)
+    mode = method_name(True, args.balanced, args.support, args.context)
+    run(args.root or Path("runs") / mode, args.balanced, args.support, args.context)

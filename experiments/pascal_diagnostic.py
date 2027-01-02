@@ -12,7 +12,7 @@ from statistics import mean
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiments.evidence import MASKS, defaults, write
+from experiments.evidence import MASKS, defaults, method_name, versions, write
 from nail.data import load, split
 
 
@@ -60,23 +60,25 @@ def diagnose(t, scores):
     }
 
 
-def run(root):
+def run(root, context=False):
+    mode = method_name(support=True, context=context)
+    models = (*versions(support=True, context=context), "linear", "unrestricted")
     views, y = load("pascal07")
     data = [x[:, :0].copy() for x in views], y
     del views
     trials = []
-    for seed in defaults(support=True):
+    for seed in defaults(support=True, context=context):
         t = split(data, seed, limit=2000)
         with np.load(root / f"pascal07_{seed:03}.npz") as z:
             for field in MASKS:
                 np.testing.assert_array_equal(z[field], getattr(t, field))
-            for model in ("v6", "v7", "linear", "unrestricted"):
+            for model in models:
                 if model == "linear" and seed > 10:
                     continue
                 trials.append(dict(seed=seed, model=model, **diagnose(t, z[model])))
     summary = []
     for suite, main in (("main", True), ("confirm", False)):
-        for model in ("v6", "v7", "linear", "unrestricted"):
+        for model in models:
             items = [
                 r for r in trials if (r["seed"] <= 10) == main and r["model"] == model
             ]
@@ -94,10 +96,13 @@ def run(root):
                     )
                 )
     write(root / "pascal_trials.csv", trials)
-    write(root / "support_pascal.csv", summary)
+    write(root / f"{mode}_pascal.csv", summary)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--root", type=Path, default=Path("runs/support"))
-    run(cli.parse_args().root)
+    cli.add_argument("--root", type=Path)
+    cli.add_argument("--context", action="store_true", help="Diagnose v8 and v7")
+    args = cli.parse_args()
+    mode = method_name(support=True, context=args.context)
+    run(args.root or Path("runs") / mode, args.context)
