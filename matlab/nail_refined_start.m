@@ -27,6 +27,7 @@ function [views,rows,warm,rel,shift] = nail_refined_start(X,Y,Ox,Oy,opts)
 % a correction for missing rare labels as the optional fifth output.
 % It retains recall propagation. With nonempty and 17 to 32
 % labels it uses visible positives to adjust the final conditional odds.
+% Mode 'precision' uses the same initialization as 'ranking'.
 % In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
@@ -53,7 +54,7 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.ranking=isfield(opts,'mode') && strcmpi(opts.mode,'ranking');
+opts.ranking=isfield(opts,'mode') && any(strcmpi(opts.mode,{'ranking','precision'}));
 opts.recall=opts.ranking || (isfield(opts,'mode') && strcmpi(opts.mode,'recall'));
 opts.calibrated=opts.recall || (isfield(opts,'mode') && strcmpi(opts.mode,'calibrated'));
 opts.context=opts.calibrated || (isfield(opts,'mode') && strcmpi(opts.mode,'context'));

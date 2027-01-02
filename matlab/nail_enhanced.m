@@ -33,8 +33,12 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % kernels and adjusts missing labels with one to five observed positives.
 % At 17 to 32 labels with nonempty=true
 % it adjusts negative evidence and label priors after propagation.
+% Set opts.mode='precision' for v12. Above 32 labels or at 17 to 32
+% labels with nonempty=true, it scales mu by h^2 for Gaussian kernels
+% and h for linear kernels, h=max(1,min(64,k-1)). model.options retains
+% the requested mu. Missing-label corrections are saved in model.offset.
 % Set opts.nonempty=true only if samples must have at least one positive
-% label. In recall and ranking it can also affect fully unlabeled rows.
+% label. From recall onward it can also affect fully unlabeled rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
 % For the original constraints see nail_fit with opts.mode = 'paper'.
 if nargin < 5, opts = struct(); end
@@ -67,6 +71,12 @@ else
     rel = ones(1,m)/m;
 end
 k = max(1,floor(o.subRatio*min([cellfun(@(a) size(a,2),D.X) c])));
+usePrecision = strcmp(o.mode,'precision') && (c>32 || (c>16 && o.nonempty));
+fit = o;
+if usePrecision
+    h = max(1,min(64,k-1));
+    fit.mu = o.mu*h^(1+o.rbf);
+end
 if k==1
     % No contrast exists. Keep the rank-one fallback reproducible.
     before = rng; cleanup = onCleanup(@() rng(before)); %#ok<NASGU>
@@ -94,7 +104,7 @@ alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
-context = any(strcmp(o.mode,{'context','calibrated','recall','ranking'}));
+context = any(strcmp(o.mode,{'context','calibrated','recall','ranking','precision'}));
 support = (context || strcmp(o.mode,'support')) && c>32;
 balanced = support || (strcmp(o.mode,'balanced') && c>32);
 rescale = balanced || (strcmp(o.mode,'joint') && c>32);
@@ -132,7 +142,7 @@ if rescale
     if strcmp(o.variant,'no_head_scaling'), headScale = 1; end
 end
 for it = 1:o.maxIter
-    [base,~,~,gF,gU,gb] = objective(D,o,F,U,b,alpha,beta);
+    [base,~,~,gF,gU,gb] = objective(D,fit,F,U,b,alpha,beta);
     % Work in the tangent space before applying simplex projection.
     gF = gF-mean(gF,2);
     gU{end} = gU{end}-mean(gU{end},1);
@@ -174,7 +184,7 @@ for it = 1:o.maxIter
             if v<=m, ut{v} = max(ut{v},0); end
             slope = slope+sum(gU{v}(:).*(ut{v}(:)-U{v}(:)));
         end
-        [val,J,S] = objective(D,o,ft,ut,bt,alpha,beta);
+        [val,J,S] = objective(D,fit,ft,ut,bt,alpha,beta);
         if isfinite(val) && val<=base+1e-4*slope
             accepted = true;
             break
@@ -203,11 +213,63 @@ if o.refined && ~isempty(rare)
     if isscalar(D.offset), D.offset=zeros(n,c)+D.offset; end
     D.offset(:,rare.target)=D.offset(:,rare.target)+rare.delta;
 end
-P = sigmoid(F*U{end}+b+D.offset);
+head = F*U{end}+b;
+if usePrecision
+    D.offset = precision_offset(D.offset,head+D.offset,y,Oy);
+end
+P = sigmoid(head+D.offset);
 model.offset = D.offset;
 model.F = F; model.U = U; model.b = b; model.alpha = alpha; model.beta = beta;
 model.iterations = it; model.trace = trace(1:it,:); model.loss = trace(1:it,2);
 model.options = o; model.residuals = J; model.HSIC = S;
+end
+
+function offset = precision_offset(offset,z,y,known)
+% Use the fitted logits including v11's rare-label shift. Only missing
+% labels compete, and all comparisons use the same unmodified scores.
+[n,c] = size(z);
+if c<=32
+    rows = ~any(y,2) & sum(~known,2)>=2;
+    if ~any(rows), return; end
+    scores = z(rows,:);
+    missing = ~known(rows,:);
+    top = top_missing(scores,missing,2);
+    gap = top(:,1)-top(:,2);
+    cost = 0.1*max(0,0.5-gap).*min(1,max(0,1+2*scores));
+    offset(rows,:) = offset(rows,:)-cost.*missing;
+    return
+end
+support = sum(y,1);
+rare = support<=5;
+if ~any(rare), return; end
+budget = max(1,floor(c*sum(support)/nnz(known)));
+seen = sum(y,2);
+width = min(c,budget+2);
+top = top_missing(z,~known,width);
+scores = z(:,rare);
+excess = zeros(size(scores));
+% Count up to three budget overruns. A strict comparison gives tied
+% candidates equal ranks without forming a label-by-label matrix.
+for j = budget:budget+2
+    rank = j-seen;
+    bound = top((1:n)'+n*(min(width,max(1,rank))-1));
+    bound(rank<=0) = Inf;
+    bound(rank>width) = -Inf;
+    excess = excess+(scores<bound);
+end
+cost = 0.1*min(1,max(0,1+2*scores)).*excess;
+offset(:,rare) = offset(:,rare)-cost.*~known(:,rare);
+end
+
+function top = top_missing(z,missing,width)
+z(~missing) = -Inf;
+if exist('maxk','builtin') || exist('maxk','file')
+    top = maxk(z,width,2);
+else
+    % Octave releases without maxk.
+    top = sort(z,2,'descend');
+    top = top(:,1:width);
+end
 end
 
 function [views,rows,K] = prepare(X,Ox,o)
@@ -441,9 +503,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking'}));
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking','precision'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated, recall or ranking with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated, recall, ranking or precision with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
@@ -470,10 +532,10 @@ validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'}
 validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
 validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
 variants = {'full','no_hsic','squared','uniform','bce'};
-if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall','ranking'}))
+if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall','ranking','precision'}))
     variants = [variants {'no_bias_scaling','no_head_scaling'}];
 end
-if any(strcmp(o.mode,{'support','context','calibrated','recall','ranking'}))
+if any(strcmp(o.mode,{'support','context','calibrated','recall','ranking','precision'}))
     variants = [variants {'constant_bias','constant_head','uncapped','squared_uncapped'}];
 end
 if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ~any(strcmp(o.variant,variants))

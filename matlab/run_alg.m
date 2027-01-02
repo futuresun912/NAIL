@@ -6,7 +6,7 @@ function [result, detail] = run_alg(method,kernel,dataset,isFixed,lambda,mu,subR
 % The first ten inputs match the released code. Trailing defaults:
 %   repeats=10, maxIter=12, mode='enhanced' (or 'refined', 'bias', 'paper',
 %   'transfer', 'evidence', 'joint', 'balanced', 'support', 'context',
-%   'calibrated', 'recall' or 'ranking'). For transfer through ranking,
+%   'calibrated', 'recall', 'ranking' or 'precision'). From transfer onward,
 %   maxIter=[] selects 2 updates and mu=[] selects 100. These modes enable
 %   opts.nonempty for Pascal07, assuming at least one positive label per image.
 %   pcaWidth=50 for images (0 disables in bias/paper modes), firstSeed=1.
@@ -20,7 +20,7 @@ function [result, detail] = run_alg(method,kernel,dataset,isFixed,lambda,mu,subR
 % [HS RS AP AUC numberOfEntries mixedRows]. Nothing is written to disk.
 if nargin < 11 || isempty(repeats), repeats = 10; end
 if nargin < 13 || isempty(mode), mode = 'enhanced'; end
-transfer = any(strcmpi(mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking'}));
+transfer = any(strcmpi(mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking','precision'}));
 if nargin < 12 || isempty(maxIter)
     if transfer, maxIter=2; else, maxIter=12; end
 end
