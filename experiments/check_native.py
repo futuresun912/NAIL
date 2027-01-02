@@ -1,4 +1,4 @@
-"""Compare Python and GNU Octave on identical masked rows for v2 through v8."""
+"""Compare Python and GNU Octave on identical masked rows for v2 through v9."""
 
 import argparse
 import os
@@ -40,7 +40,9 @@ def check(
     balanced=False,
     support=False,
     context=False,
+    calibrated=False,
 ):
+    context = context or calibrated
     support = support or context
     balanced = balanced or support
     evidence = evidence or joint or balanced
@@ -57,7 +59,7 @@ def check(
     env = dict(os.environ)
     env["NAIL_NATIVE_DIR"] = str(Path(nail.__file__).resolve().parents[1] / "matlab")
     env["NAIL_MODE"] = (
-        method_name(joint, balanced, support, context)
+        method_name(joint, balanced, support, context, calibrated)
         if evidence
         else ("transfer" if transfer else "refined")
     )
@@ -78,6 +80,7 @@ def check(
                     balanced=balanced,
                     support=support,
                     context=context,
+                    calibrated=calibrated,
                 )
                 model = fit_transfer(
                     trial.raw,
@@ -120,6 +123,9 @@ if __name__ == "__main__":
     parser.add_argument("--octave", default="octave-cli")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--calibrated", action="store_true", help="Compare v9 instead of v2"
+    )
+    modes.add_argument(
         "--context", action="store_true", help="Compare v8 instead of v2"
     )
     modes.add_argument(
@@ -156,4 +162,5 @@ if __name__ == "__main__":
                 args.balanced,
                 args.support,
                 args.context,
+                args.calibrated,
             )

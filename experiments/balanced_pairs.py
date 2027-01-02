@@ -1,4 +1,4 @@
-"""Paired contrasts for v6–v8. Resample splits, keeping nested rates together."""
+"""Paired contrasts for v6–v9. Resample splits, keeping nested rates together."""
 
 import argparse
 import csv
@@ -47,8 +47,8 @@ def read(path):
         yield from csv.DictReader(stream)
 
 
-def analyze(root, *, support=False, context=False):
-    flags = (False, True, support, context)
+def analyze(root, *, support=False, context=False, calibrated=False):
+    flags = (False, True, support, context, calibrated)
     seeds = defaults(*flags)
     baseline, current = versions(*flags)
     models = (current, baseline, "start")
@@ -101,14 +101,18 @@ def analyze(root, *, support=False, context=False):
                     **contrast(full, other, samples),
                 )
 
-                if support or context:
+                if support or context or calibrated:
                     row = {"dataset": dataset, **row}
                 yield row
 
     trials = index(read(root / "trials.csv"), "dataset", "task", "model")
     frequency = index(read(root / "frequency_trials.csv"), "task", "support", "model")
     for task in ("hidden", "holdout"):
-        for dataset in ("corel5k", "pascal07") if support or context else ("corel5k",):
+        for dataset in (
+            ("corel5k", "pascal07")
+            if support or context or calibrated
+            else ("corel5k",)
+        ):
             yield from compare(
                 trials,
                 "gaussian",
@@ -130,6 +134,10 @@ def analyze(root, *, support=False, context=False):
                 ("win_fraction", "recall", "f1"),
             )
 
+    if calibrated:
+        # v9 has two separate image controls and no v6–v8 linear sweep.
+        return
+
     sweep = index(
         (
             row
@@ -140,11 +148,11 @@ def analyze(root, *, support=False, context=False):
         "missing_pct",
         "variant",
     )
-    methods = (*variants(*flags), "start")
+    methods = (*variants(*flags[:4]), "start")
     expected = {(s, str(rate), m) for s in seeds for rate in RATES for m in methods}
     if set(sweep) != expected:
         raise ValueError("Expected complete main and confirmation sweeps")
-    if support or context:
+    if support or context or calibrated:
         # At lower missing rates some splits have no hidden rare positives.
         yield from compare(
             sweep,
@@ -168,12 +176,22 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path)
     modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--calibrated", action="store_true", help="Run paired v9 analysis"
+    )
     modes.add_argument("--context", action="store_true", help="Run paired v8 analysis")
     modes.add_argument("--support", action="store_true", help="Run paired v7 analysis")
     args = cli.parse_args()
-    mode = method_name(False, True, args.support, args.context)
+    mode = method_name(False, True, args.support, args.context, args.calibrated)
     root = args.root or Path("runs") / mode
     write(
         root / f"{mode}_pairs.csv",
-        list(analyze(root, support=args.support, context=args.context)),
+        list(
+            analyze(
+                root,
+                support=args.support,
+                context=args.context,
+                calibrated=args.calibrated,
+            )
+        ),
     )

@@ -49,13 +49,13 @@ def by_support(weak, y, scores, mask):
         }
 
 
-def run(root, balanced=False, support=False, context=False):
+def run(root, balanced=False, support=False, context=False, calibrated=False):
     xs, y = load("corel5k")
     data = [x[:, :0] for x in xs], y
     del xs
     rows = []
     groups = defaultdict(list)
-    flags = (True, balanced, support, context)
+    flags = (True, balanced, support, context, calibrated)
     models = ("start", *versions(*flags))
     for seed in defaults(*flags):
         t = split(data, seed, limit=2000)
@@ -86,6 +86,9 @@ if __name__ == "__main__":
     cli.add_argument("--root", type=Path)
     versions_cli = cli.add_mutually_exclusive_group()
     versions_cli.add_argument(
+        "--calibrated", action="store_true", help="Compare v9 with v8"
+    )
+    versions_cli.add_argument(
         "--context", action="store_true", help="Compare v8 with v7"
     )
     versions_cli.add_argument(
@@ -95,5 +98,11 @@ if __name__ == "__main__":
         "--balanced", action="store_true", help="Compare v6 with v5"
     )
     args = cli.parse_args()
-    mode = method_name(True, args.balanced, args.support, args.context)
-    run(args.root or Path("runs") / mode, args.balanced, args.support, args.context)
+    mode = method_name(True, args.balanced, args.support, args.context, args.calibrated)
+    run(
+        args.root or Path("runs") / mode,
+        args.balanced,
+        args.support,
+        args.context,
+        args.calibrated,
+    )

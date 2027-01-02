@@ -60,14 +60,18 @@ def diagnose(t, scores):
     }
 
 
-def run(root, context=False):
-    mode = method_name(support=True, context=context)
-    models = (*versions(support=True, context=context), "linear", "unrestricted")
+def run(root, context=False, calibrated=False):
+    mode = method_name(support=True, context=context, calibrated=calibrated)
+    models = (
+        *versions(support=True, context=context, calibrated=calibrated),
+        "linear",
+        "unrestricted",
+    )
     views, y = load("pascal07")
     data = [x[:, :0].copy() for x in views], y
     del views
     trials = []
-    for seed in defaults(support=True, context=context):
+    for seed in defaults(support=True, context=context, calibrated=calibrated):
         t = split(data, seed, limit=2000)
         with np.load(root / f"pascal07_{seed:03}.npz") as z:
             for field in MASKS:
@@ -102,7 +106,9 @@ def run(root, context=False):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path)
-    cli.add_argument("--context", action="store_true", help="Diagnose v8 and v7")
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument("--calibrated", action="store_true", help="Diagnose v9 and v8")
+    modes.add_argument("--context", action="store_true", help="Diagnose v8 and v7")
     args = cli.parse_args()
-    mode = method_name(support=True, context=args.context)
-    run(args.root or Path("runs") / mode, args.context)
+    mode = method_name(support=True, context=args.context, calibrated=args.calibrated)
+    run(args.root or Path("runs") / mode, args.context, args.calibrated)
