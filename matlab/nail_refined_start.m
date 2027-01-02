@@ -1,4 +1,4 @@
-function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
+function [views,rows,warm,rel,shift] = nail_refined_start(X,Y,Ox,Oy,opts)
 %NAIL_REFINED_START Build a centered feature kernel and estimate weak labels.
 % [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % Only rows selected by Ox and labels selected by Oy are used. Each returned
@@ -23,6 +23,10 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % Mode 'recall' adds a support-dependent adjustment above 32 labels.
 % With nonempty it mixes in a sharpened single-positive hypothesis on
 % rows without visible positives when there are 17 to 32 labels.
+% Mode 'ranking' composes two RBF kernels above 32 labels and returns
+% a correction for missing rare labels as the optional fifth output.
+% It retains recall propagation. With nonempty and 17 to 32
+% labels it uses visible positives to adjust the final conditional odds.
 % In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
@@ -49,7 +53,8 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.recall=isfield(opts,'mode') && strcmpi(opts.mode,'recall');
+opts.ranking=isfield(opts,'mode') && strcmpi(opts.mode,'ranking');
+opts.recall=opts.ranking || (isfield(opts,'mode') && strcmpi(opts.mode,'recall'));
 opts.calibrated=opts.recall || (isfield(opts,'mode') && strcmpi(opts.mode,'calibrated'));
 opts.context=opts.calibrated || (isfield(opts,'mode') && strcmpi(opts.mode,'context'));
 opts.evidence=opts.context || (isfield(opts,'mode') && ...
@@ -70,9 +75,10 @@ if ~isfield(opts,'maxDim'), opts.maxDim=50; end
 opts.adaptive=~(isfield(opts,'variant') && strcmp(opts.variant,'uniform'));
 validateattributes(opts.ridge,{'numeric'},{'scalar','real','finite','positive'});
 validateattributes(opts.maxDim,{'numeric'},{'scalar','positive','finite','integer'});
+shift=[];
 [views,rows,K,rel] = prepare_views(X,Ox,y,known,prior,opts);
 if opts.transfer
-    warm = transfer_start(K,y,known,prior,opts);
+    [warm,shift] = transfer_start(K,y,known,prior,opts);
     return
 end
 f = feature_scores(K,y,known,prior,opts.ridge);
@@ -87,12 +93,14 @@ end
 warm = min(1-1e-4,max(1e-4,prior+f+correction));
 end
 
-function warm=transfer_start(K,y,known,prior,o)
+function [warm,shift]=transfer_start(K,y,known,prior,o)
+shift=[];
 % Transfer estimates only during initialization. The optimizer's label
 % mask never includes the soft entries.
 c=size(y,2);
 support=o.context || strcmpi(o.mode,'support');
 medium=c>16 && c<=32;
+rankMedium=o.ranking && medium && o.nonempty;
 if c<=16
     [A,d]=conditional_map(y,known,prior,0.1);
     estimate=@(r) condition_rows(A,d,r,known);
@@ -105,7 +113,9 @@ else
         [delta,denom,joint,present,count]=association_map(y,known,prior,shrink,reg);
         estimate=@(r) (r*delta)./denom;
     end
-    if o.evidence
+    if rankMedium
+        [logits,negative]=label_logits(y,known,prior,joint,present,count,true,true);
+    elseif o.evidence
         logits=label_logits(y,known,prior,joint,present,count,support && medium,o.calibrated);
     end
 end
@@ -135,6 +145,12 @@ if c<=16
     if o.evidence, correction=1.1*correction; end
     warm=prior+1.5*f+correction;
 elseif o.evidence
+    if rankMedium
+        % Propagation above uses recall's 0.75 weight. For the final
+        % odds use 0.25 with a visible positive and 1.25 without one.
+        havePositive=any(y,2);
+        logits=logits+(0.5-havePositive).*negative;
+    end
     balanced=c>32 && (support || strcmpi(o.mode,'balanced'));
     coverage=1;
     if balanced
@@ -150,6 +166,10 @@ elseif o.evidence
         predicted=max(0.2,sum(missing./(1+exp(-logits)),2));
         expected=max(0.2,sum(missing.*prior,2));
         logits=logits-0.5*log(predicted./expected);
+        if rankMedium
+            % Shift less frequent labels only after the row mass adjustment.
+            logits=logits+havePositive.*(prior-max(prior));
+        end
     end
     warm=1./(1+exp(-logits));
     if c>32
@@ -171,6 +191,28 @@ elseif o.evidence
     end
 else
     warm=prior+2*f+estimate((y-prior-f).*known);
+end
+if o.ranking && c>32
+    % Form a compact correction from the unboosted, calibrated scores.
+    % Only observed positives in the target columns vote. Common labels
+    % supply context. No n-by-n similarity matrix is needed.
+    support=sum(y,1);
+    target=support>0 & support<=5;
+    source=support>5;
+    if any(target) && any(source)
+        base=adjust_scores(warm,seen,y,known,o.nonempty);
+        z=base(:,source);
+        p=mean(z,1);
+        visible=logical(known(:,source));
+        src=y(:,source);
+        z(visible)=src(visible);
+        z=(z-mean(z,1))./sqrt(p.*(1-p)+0.01);
+        z=min(4,max(-3,z));
+        z=z./(0.1+sqrt(sum(z.^2,2)));
+        delta=(z*(z'*y(:,target))).*(0.25./sqrt(1+support(target)));
+        delta(logical(known(:,target)))=0;
+        shift=struct('target',target,'delta',delta);
+    end
 end
 if o.recall && c>32
     % Apply the correction only where at least one positive was seen.
@@ -214,7 +256,7 @@ if nonempty
 end
 end
 
-function logits=label_logits(y,known,prior,joint,present,count,contrast,calibrated)
+function [logits,negative]=label_logits(y,known,prior,joint,present,count,contrast,calibrated)
 % Use each target's co-occurrence counts with visible positive and
 % negative labels. The diagonal contributes zero log evidence.
 c=size(y,2);
@@ -237,8 +279,11 @@ else
     pos=log(co')-log(prior');
     neg=log1p(-co')-log1p(-prior');
 end
-evidence=(y*pos)./max(1,sum(y,2))+(known-y)*neg;
+negative=(known-y)*neg;
+evidence=(y*pos)./max(1,sum(y,2))+negative;
 logits=log(prior./(1-prior))+evidence;
+% Reuse the same product when ranking needs unweighted negative evidence.
+if nargout>1 && contrast, negative=negative/0.75; end
 end
 
 function logits=evidence_logits(d,ridge,f,rhs,seen,prior,logits,coverage,contrast)
@@ -312,6 +357,15 @@ for v=1:m
     mu=mean(h,1);
     h=h+mean(mu)-mu'-mu;
     h=h/max(mean(diag(h)),1e-8);
+    if o.ranking && numel(prior)>32
+        % RBF of distances in the original view kernel's feature space.
+        d=diag(h);
+        dist=max(d+d'-2*h,0);
+        h=exp(-dist/max(mean(dist(:)),1e-8));
+        mu=mean(h,1);
+        h=h+mean(mu)-mu'-mu;
+        h=h/max(mean(diag(h)),1e-8);
+    end
     if o.adaptive, align(v)=alignment(h,target(ix,:)); end
     parts{v}=h;
     if wide

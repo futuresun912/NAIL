@@ -29,8 +29,12 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % supported labels above 32 labels and adds a single-positive component
 % on rows without visible positives at 17 to 32 labels with nonempty=true.
 % This may increase false positives. Use calibrated to reproduce v9.
+% Set opts.mode='ranking' for v11. Above 32 labels it composes the view
+% kernels and adjusts missing labels with one to five observed positives.
+% At 17 to 32 labels with nonempty=true
+% it adjusts negative evidence and label priors after propagation.
 % Set opts.nonempty=true only if samples must have at least one positive
-% label. In recall mode it can also affect rows with no visible labels.
+% label. In recall and ranking it can also affect fully unlabeled rows.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
 % For the original constraints see nail_fit with opts.mode = 'paper'.
 if nargin < 5, opts = struct(); end
@@ -57,7 +61,7 @@ D.sign = 2*(observed>0)-1;
 y = zeros(n,c); y(D.idx) = observed>0;
 prior = (sum(y,1)+0.5)./(sum(Oy,1)+1);
 if o.refined
-    [D.X,D.rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,o);
+    [D.X,D.rows,warm,rel,rare] = nail_refined_start(X,Y,Ox,Oy,o);
 else
     [D.X,D.rows,K] = prepare(X,Ox,o);
     rel = ones(1,m)/m;
@@ -90,7 +94,7 @@ alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
-context = any(strcmp(o.mode,{'context','calibrated','recall'}));
+context = any(strcmp(o.mode,{'context','calibrated','recall','ranking'}));
 support = (context || strcmp(o.mode,'support')) && c>32;
 balanced = support || (strcmp(o.mode,'balanced') && c>32);
 rescale = balanced || (strcmp(o.mode,'joint') && c>32);
@@ -193,6 +197,12 @@ end
 shift = min(U{end},[],1);
 U{end} = U{end}-shift;
 b = b+k*shift;
+% Add the post-fit shift only at unknown entries. The observed objective
+% and its trace are unchanged. Keep the correction in the saved model.
+if o.refined && ~isempty(rare)
+    if isscalar(D.offset), D.offset=zeros(n,c)+D.offset; end
+    D.offset(:,rare.target)=D.offset(:,rare.target)+rare.delta;
+end
 P = sigmoid(F*U{end}+b+D.offset);
 model.offset = D.offset;
 model.F = F; model.U = U; model.b = b; model.alpha = alpha; model.beta = beta;
@@ -431,9 +441,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall'}));
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall','ranking'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated or recall with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated, recall or ranking with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
@@ -460,10 +470,10 @@ validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'}
 validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
 validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
 variants = {'full','no_hsic','squared','uniform','bce'};
-if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall'}))
+if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall','ranking'}))
     variants = [variants {'no_bias_scaling','no_head_scaling'}];
 end
-if any(strcmp(o.mode,{'support','context','calibrated','recall'}))
+if any(strcmp(o.mode,{'support','context','calibrated','recall','ranking'}))
     variants = [variants {'constant_bias','constant_head','uncapped','squared_uncapped'}];
 end
 if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ~any(strcmp(o.variant,variants))
