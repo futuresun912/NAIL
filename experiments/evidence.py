@@ -1,4 +1,4 @@
-"""Compare consecutive NAIL releases on identical splits (v4–v9)."""
+"""Compare consecutive NAIL releases on identical splits (v4–v10)."""
 
 import argparse
 import csv
@@ -19,8 +19,15 @@ from nail.data import SIZES, load, split
 
 
 def method_name(
-    joint=False, balanced=False, support=False, context=False, calibrated=False
+    joint=False,
+    balanced=False,
+    support=False,
+    context=False,
+    calibrated=False,
+    recall=False,
 ):
+    if recall:
+        return "recall"
     if calibrated:
         return "calibrated"
     if context:
@@ -31,8 +38,15 @@ def method_name(
 
 
 def versions(
-    joint=False, balanced=False, support=False, context=False, calibrated=False
+    joint=False,
+    balanced=False,
+    support=False,
+    context=False,
+    calibrated=False,
+    recall=False,
 ):
+    if recall:
+        return "v9", "v10"
     if calibrated:
         return "v8", "v9"
     if context:
@@ -44,7 +58,11 @@ def versions(
     return ("v4", "v5") if joint else ("v3", "v4")
 
 
-def first_confirmation(joint, balanced, support=False, context=False, calibrated=False):
+def first_confirmation(
+    joint, balanced, support=False, context=False, calibrated=False, recall=False
+):
+    if recall:
+        return 1701
     if calibrated:
         return 1501
     if context:
@@ -55,9 +73,14 @@ def first_confirmation(joint, balanced, support=False, context=False, calibrated
 
 
 def defaults(
-    joint=False, balanced=False, support=False, context=False, calibrated=False
+    joint=False,
+    balanced=False,
+    support=False,
+    context=False,
+    calibrated=False,
+    recall=False,
 ):
-    first = first_confirmation(joint, balanced, support, context, calibrated)
+    first = first_confirmation(joint, balanced, support, context, calibrated, recall)
     return (*range(1, 11), *range(first, first + 10))
 
 
@@ -69,7 +92,7 @@ def shares_start(version, labels):
     return (
         version == "v5"
         or (version == "v7" and not 16 < labels <= 32)
-        or (version in ("v8", "v9") and labels <= 16)
+        or (version in ("v8", "v9", "v10") and labels <= 16)
     )
 
 
@@ -83,13 +106,14 @@ def evaluate(
     support=False,
     context=False,
     calibrated=False,
+    recall=False,
 ):
     """Time only preprocessing, fitting and scoring. Alternate order by seed."""
     weak = t.weak
     prior = name == "pascal07"
     archive = {k: getattr(t, k) for k in MASKS}
     archive["baseline"] = "in_tree" if old is nail else "separate"
-    base, current = versions(joint, balanced, support, context, calibrated)
+    base, current = versions(joint, balanced, support, context, calibrated, recall)
     cases = [(base, old), (current, nail)]
     # A separate checkout only accepts options available in its own release.
     settings = {
@@ -98,6 +122,7 @@ def evaluate(
         "v7": {"support": True},
         "v8": {"context": True},
         "v9": {"calibrated": True},
+        "v10": {"recall": True},
     }
     starts = {}
     if seed % 2:
@@ -156,6 +181,7 @@ def verify(
     support=False,
     context=False,
     calibrated=False,
+    recall=False,
 ):
     """Validate the split and descent checks before computing any metrics."""
     for key in MASKS:
@@ -170,7 +196,7 @@ def verify(
         if not np.isfinite(z[key]).all() or np.any(z[key] < 0):
             raise ValueError("Invalid weight")
     np.testing.assert_allclose(np.linalg.norm(z["beta"], axis=1), 1.0)
-    pair = versions(joint, balanced, support, context, calibrated)
+    pair = versions(joint, balanced, support, context, calibrated, recall)
     for version in pair:
         trace = z[version + "_trace"]
         if (
@@ -188,7 +214,7 @@ def verify(
                 raise ValueError("Invalid timing")
     if replay:
         fresh = evaluate(
-            t, seed, name, nail, joint, balanced, support, context, calibrated
+            t, seed, name, nail, joint, balanced, support, context, calibrated, recall
         )
         for key in (
             *pair,
@@ -244,9 +270,15 @@ def write(path, rows):
 
 
 def summarize(
-    rows, joint=False, balanced=False, support=False, context=False, calibrated=False
+    rows,
+    joint=False,
+    balanced=False,
+    support=False,
+    context=False,
+    calibrated=False,
+    recall=False,
 ):
-    previous, current = versions(joint, balanced, support, context, calibrated)
+    previous, current = versions(joint, balanced, support, context, calibrated, recall)
     groups = defaultdict(list)
     if len({r["baseline"] for r in rows}) != 1:
         raise ValueError("Do not mix in-tree and separate baselines")
@@ -294,9 +326,13 @@ def summarize(
 def run(args):
     joint, balanced, support = args.joint, args.balanced, args.support
     context = getattr(args, "context", False)
+    recall = getattr(args, "recall", False)
     calibrated = getattr(args, "calibrated", False)
-    base, current = versions(joint, balanced, support, context, calibrated)
-    refit = (1, first_confirmation(joint, balanced, support, context, calibrated))
+    base, current = versions(joint, balanced, support, context, calibrated, recall)
+    refit = (
+        1,
+        first_confirmation(joint, balanced, support, context, calibrated, recall),
+    )
     old = release_module(args.baseline) if args.baseline else nail
     root = args.out
     root.mkdir(exist_ok=True, parents=True)
@@ -315,7 +351,16 @@ def run(args):
             path = root / f"{name}_{seed:03}.npz"
             if fitting:
                 z = evaluate(
-                    t, seed, name, old, joint, balanced, support, context, calibrated
+                    t,
+                    seed,
+                    name,
+                    old,
+                    joint,
+                    balanced,
+                    support,
+                    context,
+                    calibrated,
+                    recall,
                 )
                 if args.reference and seed <= 10:
                     with np.load(args.reference / path.name) as prev:
@@ -336,6 +381,7 @@ def run(args):
                     support=support,
                     context=context,
                     calibrated=calibrated,
+                    recall=recall,
                 )
                 np.savez_compressed(path, **z)
             else:
@@ -351,14 +397,15 @@ def run(args):
                         support=support,
                         context=context,
                         calibrated=calibrated,
+                        recall=recall,
                     )
             all_rows.extend(rows)
             print(name, seed, "refit" if replay else "checked", flush=True)
     write(root / "trials.csv", all_rows)
     write(
         root
-        / f"{method_name(joint, balanced, support, context, calibrated)}_summary.csv",
-        summarize(all_rows, joint, balanced, support, context, calibrated),
+        / f"{method_name(joint, balanced, support, context, calibrated, recall)}_summary.csv",
+        summarize(all_rows, joint, balanced, support, context, calibrated, recall),
     )
 
 
@@ -368,6 +415,11 @@ if __name__ == "__main__":
     cli.add_argument("--seeds", nargs="+", type=int)
     cli.add_argument("--out", type=Path)
     releases = cli.add_mutually_exclusive_group()
+    releases.add_argument(
+        "--recall",
+        action="store_true",
+        help="Compare v10 with v9 on seeds 1–10 and 1701–1710",
+    )
     releases.add_argument(
         "--calibrated",
         action="store_true",
@@ -394,6 +446,9 @@ if __name__ == "__main__":
         help="Compare v5 against v4 (seeds 1–10 and 701–710)",
     )
     modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--v9", type=Path, help="Trusted v9 checkout at 0f71576 for --recall"
+    )
     modes.add_argument(
         "--v8", type=Path, help="Trusted v8 checkout at 0ed9c4c for --calibrated"
     )
@@ -424,11 +479,18 @@ if __name__ == "__main__":
         "--reference", type=Path, help="Optional baseline archive of main trials"
     )
     args = cli.parse_args()
-    flags = (args.joint, args.balanced, args.support, args.context, args.calibrated)
+    flags = (
+        args.joint,
+        args.balanced,
+        args.support,
+        args.context,
+        args.calibrated,
+        args.recall,
+    )
     base, _ = versions(*flags)
     args.baseline = getattr(args, base)
     if (
-        args.v3 or args.v4 or args.v5 or args.v6 or args.v7 or args.v8
+        args.v3 or args.v4 or args.v5 or args.v6 or args.v7 or args.v8 or args.v9
     ) and not args.baseline:
         cli.error(f"This comparison requires --{base} when using a separate baseline")
     args.seeds = args.seeds or defaults(*flags)
