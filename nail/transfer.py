@@ -22,7 +22,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use precision=True for v12, ranking=True for v11 or recall=True for v10."""
+    """Use cardinality=True for v13, precision=True for v12 or ranking=True for v11."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -418,6 +418,76 @@ def _precision_shift(logits, weak, nonempty):
     return penalty
 
 
+def _cardinality_shift(logits, weak, nonempty):
+    """Refine unknown logits after the precision correction.
+
+    For wide label spaces compare the candidate's rank with a soft estimate
+    of the total positives per row. All boundaries are computed before any
+    shift. At medium dimensions, use conditional label relationships on the
+    residuals of the unknown predictions instead of competing with known
+    positives. The fit and the mask remain unchanged in both cases.
+    """
+    n, c = weak.shape
+    if c <= 16 or (c <= 32 and not nonempty):
+        return np.zeros_like(logits)
+    known = ~np.isnan(weak)
+    if c <= 32:
+        terms = estimates(weak)
+        effects, _ = _association(terms, 5.0, 0.0)
+        residual = expit(2.7 * logits) - terms[2]
+        residual[known] = 0.0
+        delta = (0.2 * (residual @ effects)) * np.clip(1.0 + 2.0 * logits, 0, 1)
+    else:
+        positive = weak > 0
+        support = positive.sum(0)
+        budget = max(1, c * int(support.sum()) // int(known.sum()))
+        slots = budget - positive.sum(1)
+        # Only the last slot and the first extra slot are needed. Partition
+        # a single working copy, never an n-by-c-by-c comparison tensor.
+        width = min(c, budget + 1)
+        scores = np.where(known, -np.inf, logits)
+        scores.partition(-width, axis=1)
+        scores[:, -width:].sort(axis=1)
+
+        def boundary(rank):
+            threshold = scores[np.arange(n), -np.clip(rank, 1, width)]
+            threshold[rank <= 0] = np.inf
+            threshold[rank > width] = -np.inf
+            return threshold[:, None]
+
+        boost = np.where((support > 0) & (support <= 5), 0.25, 0.10)
+        delta = np.where(logits >= boundary(slots), boost, 0.0)
+        delta[logits < boundary(slots + 1)] = -0.50
+    delta[known] = 0.0
+    return delta
+
+
+def cardinality_scores(precision_scores, weak, *, nonempty=False):
+    """Update a full v12 score matrix to v13 without features or a new fit.
+
+    Use the same weak labels, row order, columns and nonempty setting as
+    the precision=True model. Do not pass thresholded or already corrected
+    predictions. Use full precision, since rounded ties may change ranks.
+    This returns scores only. It does not modify the source estimator.
+    """
+    if not isinstance(nonempty, (bool, np.bool_)):
+        raise TypeError("Expected a Boolean nonempty setting")
+    weak = np.asarray(weak, float)
+    _, known, _ = read_labels(weak)
+    scores = np.asarray(precision_scores, float)
+    if scores.shape != weak.shape or not np.all((scores > 0) & (scores < 1)):
+        raise ValueError("Expected aligned v12 scores strictly between zero and one")
+    c = weak.shape[1]
+    if c <= 16 or (c <= 32 and not nonempty):
+        return scores.copy()
+    z = logit(scores)
+    change = _cardinality_shift(z, weak, nonempty)
+    # Preserve all unadjusted values exactly, even at a decision boundary.
+    result = scores.copy()
+    np.copyto(result, expit(z + change), where=(change != 0) & ~known)
+    return result
+
+
 def _precision_options(o, k):
     """Partially or fully offset HSIC's rank normalization for v12.
 
@@ -430,6 +500,8 @@ def _precision_options(o, k):
 
 
 def _check_comparison(o, compare_recall, compare_precision):
+    if o.cardinality and (compare_recall or compare_precision):
+        raise ValueError("Use separate fits for cardinality comparisons")
     if o.precision and compare_recall:
         raise ValueError("For precision=True use compare_precision, not compare_recall")
     if compare_precision and not o.precision:
@@ -456,6 +528,12 @@ def fit_transfer(
 ):
     """Fit a transfer model with optional evidence and masked-label corrections.
 
+    Pass transfer_options(cardinality=True) for v13. This adds a rank
+    adjustment above 32 labels and transfers conditional evidence between
+    missing labels at 17–32 labels with nonempty=True. It inherits v12's
+    HSIC scaling. Use model.scores() to include all corrections. The
+    comparison flags are reserved for earlier versions.
+
     Pass transfer_options(precision=True) for v12. This extends v11 with
     a rank-dependent HSIC weight and conservative logit penalties. It
     applies above 32 labels and at 17–32 labels with nonempty=True.
@@ -476,7 +554,7 @@ def fit_transfer(
     nonempty assumption to differ from v9.
     Mark missing labels with NaN. Pass transfer_options(balanced=True)
     to enable the v6 warm start and bounded joint update. Versions v5 through
-    v12 imply evidence=True.
+    v13 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. In ranking mode it also gates the medium-label adjustment.
@@ -497,7 +575,7 @@ def fit_transfer(
     and 17–32 labels the recall start also conditions rows with no
     observed labels.
 
-    With v8–v12 and more than 16 labels, wide views skip zero
+    With v8–v13 and more than 16 labels, wide views skip zero
     columns when they span at least an eighth of the observed matrix.
     Set skip_empty=False to retain the dense multiplication order.
     """
@@ -547,6 +625,7 @@ def fit_transfer(
         sharpen=sharpen,
         _compact=True,
         _compose=compose,
+        _fast=o.cardinality and weak.ndim == 2 and weak.shape[1] > 16,
         **flags,
     )
     return _fit_prepared(
@@ -607,13 +686,13 @@ def _fit_prepared(
         del base
 
     shared = None
-    if o.precision and (compare_precision or both_kernels):
+    if o.uses_precision and (compare_precision or both_kernels):
         shared = initialize(prep, weak, o, warm, canonical=True)
     precision_active = rank_large or (weak.shape[1] > 16 and nonempty)
 
     def fit_start(cfg, initial):
         def fit_one(option):
-            adjust = option.precision and precision_active
+            adjust = option.uses_precision and precision_active
             if adjust:
                 k = latent_dimension(prep, weak.shape[1], option.ratio)
                 option = _precision_options(option, k)
@@ -639,7 +718,11 @@ def _fit_prepared(
                 if model.offset is None:
                     model.offset = np.zeros_like(initial)
                 logits += model.offset
-                model.offset -= _precision_shift(logits, weak, nonempty)
+                penalty = _precision_shift(logits, weak, nonempty)
+                model.offset -= penalty
+                if option.cardinality:
+                    logits -= penalty
+                    model.offset += _cardinality_shift(logits, weak, nonempty)
             return model
 
         if both_kernels:
@@ -736,6 +819,7 @@ class TransferViews:
             adaptive=self.options.variant != "uniform",
             sharpen=sharpen,
             _compact=True,
+            _upper=self.options.cardinality and self.labels > 16,
         )
         result = _fit_prepared(
             prep,
@@ -780,9 +864,15 @@ def prepare_transfer(
         flags["skip_empty"] = skip_empty
     # A v11/v12 comparison uses only composed blocks above 32 labels.
     blocks = prepare_blocks(
-        xs, ox, width=width, noise=noise, _compose=o.precision and labels > 32, **flags
+        xs,
+        ox,
+        width=width,
+        noise=noise,
+        _compose=o.uses_precision and labels > 32,
+        _fast=o.cardinality and labels > 16,
+        **flags,
     )
     composed = None
-    if o.ranking and not o.precision and labels > 32:
+    if o.ranking and not o.uses_precision and labels > 32:
         composed = replace(blocks, parts=[_composed_rbf(k) for k in blocks.parts])
     return TransferViews(blocks, labels, o, composed)

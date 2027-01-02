@@ -35,10 +35,15 @@ class Options:
     recall: bool = False
     ranking: bool = False
     precision: bool = False
+    cardinality: bool = False
+
+    @property
+    def uses_precision(self):
+        return self.precision or self.cardinality
 
     @property
     def uses_ranking(self):
-        return self.ranking or self.precision
+        return self.ranking or self.uses_precision
 
     @property
     def uses_recall(self):
@@ -73,16 +78,17 @@ class Options:
                 self.recall,
                 self.ranking,
                 self.precision,
+                self.cardinality,
             )
         ):
             raise ValueError(
-                "joint, balanced, support, context, calibrated, recall, ranking and precision must be Boolean"
+                "joint, balanced, support, context, calibrated, recall, ranking, precision and cardinality must be Boolean"
             )
         if (
             self.joint or self.balanced or self.uses_support
         ) and self.mode != "enhanced":
             raise ValueError(
-                "joint, balanced, support, context, calibrated, recall, ranking and precision require enhanced mode"
+                "joint, balanced, support, context, calibrated, recall, ranking, precision and cardinality require enhanced mode"
             )
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
         if self.joint or self.balanced or self.uses_support:

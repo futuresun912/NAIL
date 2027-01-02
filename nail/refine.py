@@ -112,7 +112,7 @@ class _TwoViews:
 class _RidgeBlocks:
     """Store only K[seen,seen], K[~seen,seen] and the original diagonal."""
 
-    def __init__(self, rows, parts, ox, rel, seen):
+    def __init__(self, rows, parts, ox, rel, seen, *, upper=False):
         self.seen = seen
         n = len(ox)
         size = np.count_nonzero(seen)
@@ -129,6 +129,24 @@ class _RidgeBlocks:
                 continue
             r = rank[ix]
             cols = r[target]
+            if upper:
+                # The Cholesky solver reads only the upper half of train
+                # (it factors the transpose). Retain the full test block.
+                for train, group in [
+                    (True, target),
+                    (False, np.flatnonzero(~seen[ix])),
+                ]:
+                    for i in range(0, len(group), 64):
+                        rr = group[i : i + 64]
+                        start = i if train else 0
+                        ids = r[rr, None] * size + cols[start:]
+                        part = g[rr[:, None], target[start:]]
+                        part *= w
+                        if v == 0:
+                            flat[ids] = part
+                        else:
+                            flat[ids] += part
+                continue
             for i in range(0, len(ix), 128):
                 ids = r[i : i + 128, None] * size + cols
                 weighted = np.take(g[i : i + 128], target, axis=1, mode="clip")
@@ -141,9 +159,10 @@ class _RidgeBlocks:
         self._diagonal = diag / scale / scale
         scale = scale[order]
         for i in range(0, n, 64):
-            block = K[i : i + 64]
+            start = i if upper and i + 64 <= size else 0
+            block = K[i : i + 64, start:]
             block /= scale[i : i + 64, None]
-            block /= scale[:size]
+            block /= scale[start:size]
         self.train = K[:size]
         self.holdout = K[size:]
 
@@ -184,7 +203,7 @@ def _fuse(rows, parts, ox, rel):
     return K
 
 
-def _centered_rbf(a):
+def _centered_rbf(a, *, compose=False):
     """Form normalized centered RBF similarities without a second dense float64 buffer."""
     G = a @ a.T
     d = np.diag(G).astype(float)
@@ -203,6 +222,13 @@ def _centered_rbf(a):
         tile = dist[i : i + 64]
         tile /= negative_width
         np.exp(tile, out=tile)
+    if compose:
+        # For a unit-diagonal RBF E, centering leaves squared distances
+        # 2*(1-E) unchanged. Scale cancels against the second bandwidth.
+        # Combining the two 1e-8 floors gives 1e-16/2 before rescaling.
+        dist -= 1.0
+        dist /= max(-dist.mean(), 5e-17)
+        np.exp(dist, out=dist)
     return _center_scale(dist)
 
 
@@ -239,7 +265,15 @@ def _center_scale(K):
 
 
 def prepare_blocks(
-    xs, ox, width=50, noise=None, *, fourth_root=False, skip_empty=False, _compose=False
+    xs,
+    ox,
+    width=50,
+    noise=None,
+    *,
+    fourth_root=False,
+    skip_empty=False,
+    _compose=False,
+    _fast=False,
 ):
     """Compute label-independent view kernels once for a fixed feature mask.
 
@@ -293,8 +327,8 @@ def prepare_blocks(
             if 0 < 8 * active.size <= 7 * a.shape[1]:
                 columns = active
                 a = np.take(a, columns, axis=1, mode="clip")
-        K = _centered_rbf(a)
-        if _compose:
+        K = _centered_rbf(a, compose=_compose and _fast)
+        if _compose and not _fast:
             # A single ranking fit can discard each original immediately.
             K = _composed_rbf(K, _consume=True)
         parts.append(K)
@@ -319,7 +353,9 @@ class ViewBlocks:
     views: list
     parts: list
 
-    def combine(self, weak, *, adaptive=True, sharpen=False, _compact=False):
+    def combine(
+        self, weak, *, adaptive=True, sharpen=False, _compact=False, _upper=False
+    ):
         """Recompute weights and a fresh fused kernel for the supplied labels."""
         weak = np.asarray(weak, float)
         n, m = self.ox.shape
@@ -350,7 +386,9 @@ class ViewBlocks:
         ):
             fuse = _TwoViews
         if _compact and m > 2 and not known.any(1).all():
-            kernel = _RidgeBlocks(self.rows, self.parts, self.ox, rel, known.any(1))
+            kernel = _RidgeBlocks(
+                self.rows, self.parts, self.ox, rel, known.any(1), upper=_upper
+            )
         else:
             kernel = fuse(self.rows, self.parts, self.ox, rel)
         return Prepared(self.rows, self.views, kernel, n), rel
@@ -369,6 +407,7 @@ def prepare_views(
     fourth_root=False,
     skip_empty=False,
     _compose=False,
+    _fast=False,
 ):
     """Return observed descriptors, a fused row kernel and view weights.
 
@@ -383,8 +422,11 @@ def prepare_views(
         fourth_root=fourth_root,
         skip_empty=skip_empty,
         _compose=_compose,
+        _fast=_fast,
     )
-    return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen, _compact=_compact)
+    return blocks.combine(
+        weak, adaptive=adaptive, sharpen=sharpen, _compact=_compact, _upper=_fast
+    )
 
 
 def feature_residual(prep, weak, ridge=8.0, *, imputed=None, _consume=False):
