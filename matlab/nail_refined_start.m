@@ -20,6 +20,9 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % Mode 'calibrated' uses one pseudo-observation and adjusts missing-label
 % mass at 17 to 32 labels. It also compresses histograms above 32 labels
 % and uses a fixed blend on rows with no label observations.
+% Mode 'recall' adds a support-dependent adjustment above 32 labels.
+% With nonempty it mixes in a sharpened single-positive hypothesis on
+% rows without visible positives when there are 17 to 32 labels.
 % In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
@@ -46,7 +49,8 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.calibrated=isfield(opts,'mode') && strcmpi(opts.mode,'calibrated');
+opts.recall=isfield(opts,'mode') && strcmpi(opts.mode,'recall');
+opts.calibrated=opts.recall || (isfield(opts,'mode') && strcmpi(opts.mode,'calibrated'));
 opts.context=opts.calibrated || (isfield(opts,'mode') && strcmpi(opts.mode,'context'));
 opts.evidence=opts.context || (isfield(opts,'mode') && ...
     any(strcmpi(opts.mode,{'evidence','joint','balanced','support'})));
@@ -168,7 +172,29 @@ elseif o.evidence
 else
     warm=prior+2*f+estimate((y-prior-f).*known);
 end
-warm=adjust_scores(warm,seen,y,known,o.nonempty);
+if o.recall && c>32
+    % Apply the correction only where at least one positive was seen.
+    % The exponent tends to one as the original score approaches zero.
+    support=sum(y,1);
+    ix=support>0;
+    p=min(1-1e-4,max(1e-4,warm(:,ix)));
+    power=1+(0.5+7.5./(5+support(ix))).*min(1,5*p);
+    warm(:,ix)=1-(1-p).^power;
+end
+if o.recall && medium && o.nonempty
+    % Use pre-conditioning probabilities and only missing entries.
+    rows=~any(y,2) & ~all(known,2);
+    missing=~known(rows,:);
+    p=min(1-1e-4,max(1e-4,warm(rows,:)));
+    odds=missing.*(p./(1-p)).^1.5;
+    singlePos=odds./sum(odds,2);
+    warm=adjust_scores(warm,seen,y,known,true);
+    block=warm(rows,:);
+    block(missing)=min(1-1e-4,0.5*(block(missing)+singlePos(missing)));
+    warm(rows,:)=block;
+else
+    warm=adjust_scores(warm,seen,y,known,o.nonempty);
+end
 end
 
 function warm=adjust_scores(warm,seen,y,known,nonempty)

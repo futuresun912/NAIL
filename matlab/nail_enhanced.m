@@ -25,8 +25,12 @@ function [P,model] = nail_enhanced(X,Y,Ox,Oy,opts)
 % Set opts.mode='calibrated' for v9. It adjusts the initial logits by
 % missing-label mass at 17 to 32 labels and changes the histogram
 % transform and unlabeled-row blend above 32 labels.
+% Set opts.mode='recall' for v10. It increases the initial scores of
+% supported labels above 32 labels and adds a single-positive component
+% on rows without visible positives at 17 to 32 labels with nonempty=true.
+% This may increase false positives. Use calibrated to reproduce v9.
 % Set opts.nonempty=true only if samples must have at least one positive
-% label. This opt-in prior affects partially observed all-negative rows.
+% label. In recall mode it can also affect rows with no visible labels.
 % Transfer ablations accept opts.propagate=false or opts.sharpen=false.
 % For the original constraints see nail_fit with opts.mode = 'paper'.
 if nargin < 5, opts = struct(); end
@@ -86,7 +90,7 @@ alpha = rel;
 beta = (ones(m+1)-eye(m+1))/sqrt(m);
 trace = zeros(o.maxIter,4);
 step = 1;
-context = any(strcmp(o.mode,{'context','calibrated'}));
+context = any(strcmp(o.mode,{'context','calibrated','recall'}));
 support = (context || strcmp(o.mode,'support')) && c>32;
 balanced = support || (strcmp(o.mode,'balanced') && c>32);
 rescale = balanced || (strcmp(o.mode,'joint') && c>32);
@@ -427,9 +431,9 @@ o = struct('lambda',1,'mu',1,'subRatio',0.8,'sigma',1,'kernel','gaussian', ...
            'maxIter',12,'seed',0,'ridge',1.5,'tol',1e-6,'maxDim',50,'variant','full');
 if ~isstruct(opts) || ~isscalar(opts), error('NAIL:Options','opts must be a scalar struct.'); end
 if ~isfield(opts,'mode'), opts.mode='enhanced'; end
-transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated'}));
+transfer = any(strcmpi(opts.mode,{'transfer','evidence','joint','balanced','support','context','calibrated','recall'}));
 if ~transfer && ~strcmpi(opts.mode,'refined') && ~strcmpi(opts.mode,'enhanced')
-    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context or calibrated with nail_enhanced.');
+    error('NAIL:Options','Use enhanced, refined, transfer, evidence, joint, balanced, support, context, calibrated or recall with nail_enhanced.');
 end
 o.residual = 1;
 if transfer
@@ -456,10 +460,10 @@ validateattributes(o.maxDim,{'numeric'},{'scalar','positive','finite','integer'}
 validateattributes(o.residual,{'numeric'},{'scalar','real','finite','>=',0,'<=',1});
 validateattributes(o.ridge,{'numeric'},{'scalar','real','finite','positive'});
 variants = {'full','no_hsic','squared','uniform','bce'};
-if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated'}))
+if any(strcmp(o.mode,{'joint','balanced','support','context','calibrated','recall'}))
     variants = [variants {'no_bias_scaling','no_head_scaling'}];
 end
-if any(strcmp(o.mode,{'support','context','calibrated'}))
+if any(strcmp(o.mode,{'support','context','calibrated','recall'}))
     variants = [variants {'constant_bias','constant_head','uncapped','squared_uncapped'}];
 end
 if ~any(strcmpi(o.kernel,{'gaussian','linear'})) || ~any(strcmp(o.variant,variants))
