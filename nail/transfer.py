@@ -20,7 +20,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use calibrated=True for v9, context=True for v8 or support=True for v7."""
+    """Use recall=True for v10, calibrated=True for v9, or context=True for v8."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -120,6 +120,41 @@ def _log_evidence(
     return expit(logits)
 
 
+def _single_positive(warm, y, observed):
+    """Mix nonempty conditioning with a sharpened single-positive hypothesis.
+
+    Only missing positions compete for the single positive. The odds are
+    computed before conditioning, with probabilities already clipped.
+    """
+    rows = ~y.any(1) & ~observed.all(1)
+    missing = ~observed[rows]
+    p = warm[rows]
+    odds = np.where(missing, (p / (1.0 - p)) ** 1.5, 0.0)
+    single = odds / odds.sum(1, keepdims=True)
+    adjusted = _row_adjustment(warm, y, observed)
+    mixed = 0.5 * (adjusted[rows] + single)
+    adjusted[rows] = np.where(missing, np.minimum(mixed, 1.0 - 1e-4), p)
+    return adjusted
+
+
+def _support_boost(warm, y):
+    """Shrink the complement of a plausible positive, most for low support.
+
+    The exponent approaches one for low scores. Columns without any
+    positive observations have no evidence for a boost.
+    """
+    support = y.sum(0)
+    strength = np.where(support > 0, 0.5 + 7.5 / (support + 5.0), 0.0)
+    # Work by tiles to keep transient arrays small on large label sets.
+    for i in range(0, len(warm), 128):
+        block = warm[i : i + 128]
+        power = 1.0 + strength * np.minimum(1.0, 5.0 * block)
+        np.power(1.0 - block, power, out=block, where=strength > 0)
+        np.subtract(1.0, block, out=block, where=strength > 0)
+    np.minimum(warm, 1.0 - 1e-4, out=warm)
+    return warm
+
+
 def transfer_start(
     prep,
     weak,
@@ -133,11 +168,16 @@ def transfer_start(
     context=False,
     calibrated=False,
     adjust_mass=True,
+    recall=False,
+    _consume=False,
+    _with_calibrated=False,
 ):
     """Estimate missing labels without changing the observed training mask.
 
     The v3 additive correction remains the default. With evidence=True,
     v4 uses covariance compensation up to 16 labels and log evidence above.
+    With recall=True, v10 boosts supported labels above 32 labels. At
+    17–32 labels it mixes in a single-positive hypothesis if nonempty=True.
     In v9, calibrated adjusts the final row mass at 17–32 labels and
     uses a fixed blend for fully unlabeled rows above 32 labels.
     Use adjust_mass=False to isolate the v9 conditional smoothing control.
@@ -157,9 +197,11 @@ def transfer_start(
             context,
             calibrated,
             adjust_mass,
+            recall,
         )
     ):
         raise ValueError("Expected Boolean transfer settings")
+    calibrated = calibrated or recall
     context = context or calibrated
     support = support or context
     balanced = balanced or support
@@ -167,7 +209,7 @@ def transfer_start(
     if weak.shape[1] <= 16:
         y, observed, prior = read_labels(weak)
         soft = conditional(weak, 0.0, 0.1, 1.0) if propagate else np.zeros_like(y)
-        f, _ = feature_residual(prep, weak, ridge, imputed=soft)
+        f, _ = feature_residual(prep, weak, ridge, imputed=soft, _consume=_consume)
         correction = conditional(weak, f, 0.1, 1.0)
         warm = prior + 1.5 * f + (1.1 if evidence else 1.0) * correction
     else:
@@ -195,7 +237,7 @@ def transfer_start(
             )
             residual = (y - prior) * known
             soft = (residual @ delta) / denom if propagate else np.zeros_like(y)
-        f, _ = feature_residual(prep, weak, ridge, imputed=soft)
+        f, _ = feature_residual(prep, weak, ridge, imputed=soft, _consume=_consume)
         if evidence:
             coverage = 1.0
             if balanced and large:
@@ -235,9 +277,20 @@ def transfer_start(
             else:
                 warm = additive
     warm = warm.clip(1.0e-4, 1 - 1.0e-4)
+    if _with_calibrated:
+        # The two fits share all conditional evidence and one ridge solve.
+        # Separate buffers even when the starts coincide.
+        base = warm.copy()
+        if nonempty:
+            base = _row_adjustment(base, y, observed)
+    if recall and len(prior) > 32:
+        warm = _support_boost(warm, y)
     if nonempty:
-        return _row_adjustment(warm, y, observed)
-    return warm
+        if recall and 16 < len(prior) <= 32:
+            warm = _single_positive(warm, y, observed)
+        else:
+            warm = _row_adjustment(warm, y, observed)
+    return (base, warm) if _with_calibrated else warm
 
 
 def histogram_options(weak, context, calibrated=False):
@@ -270,13 +323,17 @@ def fit_transfer(
     noise=None,
     both_kernels=False,
     skip_empty=None,
+    compare_recall=False,
 ):
     """Fit a transfer model with optional evidence and masked-label corrections.
 
-    Pass transfer_options(calibrated=True) for v9 or context=True for v8.
+    Pass transfer_options(recall=True) for the v10 recall-oriented start,
+    calibrated=True for v9 or context=True for v8. Recall mode trades
+    precision for recall. At 17–32 labels it requires the optional
+    nonempty assumption to differ from v9.
     Mark missing labels with NaN. Pass transfer_options(balanced=True)
     to enable the v6 warm start and bounded joint update. Versions v5 through
-    v9 imply evidence=True.
+    v10 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
@@ -286,7 +343,14 @@ def fit_transfer(
     keyed by "gaussian" and "linear". The models share preprocessing and
     warm scores. Each has independent factors and weights.
 
-    With context=True or calibrated=True and more than 16 labels, wide views skip zero
+    For recall=True, set compare_recall=True to return a dictionary
+    keyed by "calibrated" and "recall" from one shared ridge solve.
+    If both_kernels is also set, each value is a dictionary of kernels.
+    Only the initial scores change. The observed labels in each fit are
+    identical. With nonempty=True and 17–32 labels the recall start
+    also conditions rows with no observed labels.
+
+    With v8–v10 and more than 16 labels, wide views skip zero
     columns when they span at least an eighth of the observed matrix.
     Set skip_empty=False to retain the dense multiplication order.
     """
@@ -295,11 +359,11 @@ def fit_transfer(
         raise ValueError("Use fit() for the reference constraints")
     if not all(
         isinstance(v, (bool, np.bool_))
-        for v in (nonempty, propagate, sharpen, evidence, both_kernels)
+        for v in (nonempty, propagate, sharpen, evidence, both_kernels, compare_recall)
     ):
         raise ValueError("Expected Boolean transfer settings")
     weak = np.asarray(weak, float)
-    flags = histogram_options(weak, o.context, o.calibrated)
+    flags = histogram_options(weak, o.context, o.uses_calibration)
     if skip_empty is not None:
         flags["skip_empty"] = skip_empty
     prep, rel = prepare_views(
@@ -314,13 +378,33 @@ def fit_transfer(
         **flags,
     )
     return _fit_prepared(
-        prep, rel, weak, o, nonempty, propagate, evidence, residual, both_kernels
+        prep,
+        rel,
+        weak,
+        o,
+        nonempty,
+        propagate,
+        evidence,
+        residual,
+        both_kernels,
+        compare_recall,
     )
 
 
 def _fit_prepared(
-    prep, rel, weak, o, nonempty, propagate, evidence, residual, both_kernels
+    prep,
+    rel,
+    weak,
+    o,
+    nonempty,
+    propagate,
+    evidence,
+    residual,
+    both_kernels,
+    compare_recall,
 ):
+    if compare_recall and not o.recall:
+        raise ValueError("compare_recall requires transfer_options(recall=True)")
     warm = transfer_start(
         prep,
         weak,
@@ -332,24 +416,39 @@ def _fit_prepared(
         support=o.support,
         context=o.context,
         calibrated=o.calibrated,
+        recall=o.recall,
+        _consume=True,
+        _with_calibrated=compare_recall,
     )
-
-    def fit_one(cfg):
-        return optimize(
-            prep,
-            weak,
-            cfg,
-            warm,
-            reliability=rel.copy() if both_kernels else rel,
-            residual=residual,
-            canonical=True,
-        )
 
     # Optimization no longer needs the fused kernel.
     prep.similarity = None
-    if both_kernels:
-        return {key: fit_one(replace(o, kernel=key)) for key in ("gaussian", "linear")}
-    return fit_one(o)
+
+    def fit_start(cfg, initial):
+        def fit_one(option):
+            return optimize(
+                prep,
+                weak,
+                option,
+                initial,
+                reliability=rel.copy() if both_kernels or compare_recall else rel,
+                residual=residual,
+                canonical=True,
+            )
+
+        if both_kernels:
+            return {
+                key: fit_one(replace(cfg, kernel=key)) for key in ("gaussian", "linear")
+            }
+        return fit_one(cfg)
+
+    if compare_recall:
+        base, current = warm
+        return {
+            "calibrated": fit_start(replace(o, recall=False, calibrated=True), base),
+            "recall": fit_start(o, current),
+        }
+    return fit_start(o, warm)
 
 
 @dataclass(frozen=True)
@@ -370,6 +469,7 @@ class TransferViews:
         evidence=False,
         residual=1.0,
         both_kernels=False,
+        compare_recall=False,
     ):
         """Recompute weights, ridge fit and optimization for a new label mask."""
         weak = np.asarray(weak, float)
@@ -377,7 +477,14 @@ class TransferViews:
             raise ValueError("Labels must match the prepared rows and label count")
         if not all(
             isinstance(v, (bool, np.bool_))
-            for v in (nonempty, propagate, sharpen, evidence, both_kernels)
+            for v in (
+                nonempty,
+                propagate,
+                sharpen,
+                evidence,
+                both_kernels,
+                compare_recall,
+            )
         ):
             raise ValueError("Expected Boolean transfer settings")
         prep, rel = self.blocks.combine(
@@ -396,6 +503,7 @@ class TransferViews:
             evidence,
             residual,
             both_kernels,
+            compare_recall,
         )
 
 
@@ -417,7 +525,7 @@ def prepare_transfer(
     o = transfer_options() if options is None else options
     if o.mode != "enhanced":
         raise ValueError("Use fit() for the reference constraints")
-    flags = _view_flags(labels, o.context, o.calibrated)
+    flags = _view_flags(labels, o.context, o.uses_calibration)
     if skip_empty is not None:
         flags["skip_empty"] = skip_empty
     blocks = prepare_blocks(xs, ox, width=width, noise=noise, **flags)

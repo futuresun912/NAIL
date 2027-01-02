@@ -354,31 +354,43 @@ def prepare_views(
     return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen, _compact=_compact)
 
 
-def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
+def feature_residual(prep, weak, ridge=8.0, *, imputed=None, _consume=False):
     """Solve the shared ridge system. With two views use an exact Schur
     complement when few rows connect the view-specific training blocks.
+
+    _consume is for a single-use compact fit. In that case the packed
+    training block doubles as Cholesky storage. Its original diagonal
+    remains available for the leverage correction.
     """
     if not np.isfinite(ridge) or ridge <= 0:
         raise ValueError("Positive ridge required")
-    y, obs, prior = read_labels(weak)
+    # read_labels allocates a fresh binary array. Reuse it for the RHS.
+    right, obs, prior = read_labels(weak)
     seen = obs.any(1)
     K = prep.similarity
     obs_rows = np.flatnonzero(seen)
-    right = (y - prior) * obs
+    right -= prior
     if imputed is not None:
         # A conditional estimate replaces the zero residual for unknown
         # entries. Keep the observed right-hand side exactly unchanged.
-        if imputed.shape != y.shape or not np.isfinite(imputed).all():
+        if imputed.shape != right.shape or not np.isfinite(imputed).all():
             raise ValueError("Expected finite conditional residuals matching labels")
-        right[~obs] = imputed[~obs]
-    correction = np.zeros_like(y)
-
+        np.copyto(right, imputed, where=~obs)
+    else:
+        right *= obs
     packed = isinstance(K, _RidgeBlocks)
     if packed and not np.array_equal(seen, K.seen):
         raise ValueError("Rebuild the compact kernel when labeled rows change")
+    if packed and K.train is None:
+        raise ValueError("Rebuild the compact kernel after a single-use solve")
 
     def ridge_block(ix, rhs):
-        A = K.train.copy() if packed else _submatrix(K, ix, ix)
+        if not packed:
+            A = _submatrix(K, ix, ix)
+        elif _consume:
+            A, K.train = K.train, None
+        else:
+            A = K.train.copy()
         A.flat[:: len(A) + 1] += ridge
         # The transpose is Fortran-contiguous and can be overwritten in place.
         factor = cho_factor(A.T, lower=True, check_finite=False, overwrite_a=True)
@@ -391,6 +403,7 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
         bridge = np.intersect1d(prep.rows[0], prep.rows[1], assume_unique=True)
         bridge = bridge[seen[bridge]]
     if len(bridge) * 10 < len(obs_rows):
+        correction = np.zeros_like(right)
         # The two exclusive blocks have no common view, so their
         # cross-kernel is exactly zero. Only the bridge couples them.
         schur = _submatrix(K, bridge, bridge) + ridge * np.eye(len(bridge))
@@ -402,7 +415,7 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
                 continue
             B = _submatrix(K, ix, bridge)
             result = ridge_block(ix, np.column_stack([right[ix], B]))
-            P, Q = result[:, : y.shape[1]], result[:, y.shape[1] :]
+            P, Q = result[:, : right.shape[1]], result[:, right.shape[1] :]
             schur -= B.T @ Q
             rhs -= B.T @ P
             solved.append((rows, ix, P, Q))
@@ -418,9 +431,12 @@ def feature_residual(prep, weak, ridge=8.0, *, imputed=None):
     else:
         rhs = right[seen]
         coef = ridge_block(obs_rows, rhs)
+        correction = right
         correction[seen] = rhs - ridge * coef
         test = K.holdout if packed else _submatrix(K, np.flatnonzero(~seen), obs_rows)
         correction[~seen] = test @ coef
+        if packed and _consume:
+            K.holdout = None
     if imputed is None:
         correction *= seen.sum() / np.maximum(obs.sum(0), 1)
     return correction, prior
