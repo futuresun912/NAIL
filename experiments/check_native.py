@@ -1,4 +1,4 @@
-"""Compare Python and GNU Octave on identical masked rows for v2 through v12."""
+"""Compare Python and GNU Octave on identical masked rows for v2 through v13."""
 
 import argparse
 import os
@@ -44,7 +44,9 @@ def check(
     recall=False,
     ranking=False,
     precision=False,
+    cardinality=False,
 ):
+    precision = precision or cardinality
     ranking = ranking or precision
     recall = recall or ranking
     calibrated = calibrated or recall
@@ -72,7 +74,7 @@ def check(
     if ranking:
         env["NAIL_MODE"] = "ranking"
     if precision:
-        env["NAIL_MODE"] = "precision"
+        env["NAIL_MODE"] = "cardinality" if cardinality else "precision"
     env["NAIL_NONEMPTY"] = str(int(nonempty))
     env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with TemporaryDirectory() as tmp:
@@ -94,6 +96,7 @@ def check(
                     recall=recall,
                     ranking=ranking,
                     precision=precision,
+                    cardinality=cardinality,
                 )
                 model = fit_transfer(
                     trial.raw,
@@ -135,6 +138,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--octave", default="octave-cli")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--cardinality", action="store_true", help="Compare v13 instead of v2"
+    )
     modes.add_argument(
         "--precision", action="store_true", help="Compare v12 instead of v2"
     )
@@ -188,4 +194,5 @@ if __name__ == "__main__":
                 args.recall,
                 args.ranking,
                 args.precision,
+                args.cardinality,
             )

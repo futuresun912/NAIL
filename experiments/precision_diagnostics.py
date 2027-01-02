@@ -29,11 +29,11 @@ FIELDS = ("ap", "win_fraction", "pooled_ap", *DECISIONS) + tuple(
 )
 
 
-def evaluate(name, seed, t, archive):
+def evaluate(name, seed, t, archive, *, models=MODELS):
     """Check the archived mask and score each model on the same entries."""
     for key in MASKS:
         np.testing.assert_array_equal(archive[key], getattr(t, key), strict=True)
-    scores = {model: archive[model] for model in MODELS}
+    scores = {model: archive[model] for model in models}
     for p in scores.values():
         if p.shape != t.y.shape or not np.all((p >= 0) & (p <= 1)):
             raise ValueError("Expected one probability per sample and label")
@@ -43,7 +43,7 @@ def evaluate(name, seed, t, archive):
         if name == "corel5k":
             groups.append(("rare", mask & rare))
         for scope, subset in groups:
-            budget = int(np.count_nonzero(scores["v11"][subset] > 0.5))
+            budget = int(np.count_nonzero(scores[models[0]][subset] > 0.5))
             for model, p in scores.items():
                 cut = matched_cutoff(p[subset], budget)
                 matched = decisions(t.y, p, subset, cut)
@@ -61,11 +61,11 @@ def evaluate(name, seed, t, archive):
                 )
 
 
-def paired(rows, seeds):
-    """Compute v12 minus v11, resampling splits within each cohort."""
+def paired(rows, seeds, *, models=MODELS):
+    """Compute current minus baseline, resampling splits within each cohort."""
     records = index(rows, "dataset", "task", "scope", "model")
     groups = sorted({key[1:4] for key in records})
-    expected = {(s, *g, m) for g in groups for s in seeds for m in MODELS}
+    expected = {(s, *g, m) for g in groups for s in seeds for m in models}
     if not records or set(records) != expected:
         raise ValueError("Expected complete paired trials")
     rng = np.random.default_rng(2023)
@@ -82,7 +82,7 @@ def paired(rows, seeds):
         for metric in FIELDS:
             baseline, current = (
                 np.array([float(records[(s, *group, m)][metric]) for s in seeds])
-                for m in MODELS
+                for m in models
             )
             result = contrast(current, baseline, samples)
             if metric in ("fn", "fp", "matched_fn", "matched_fp"):
@@ -91,7 +91,7 @@ def paired(rows, seeds):
                 dataset=name,
                 task=task,
                 scope=scope,
-                control="v11",
+                control=models[0],
                 metric=metric,
                 **result,
             )
