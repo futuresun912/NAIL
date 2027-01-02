@@ -18,7 +18,7 @@ from .start import read_labels
 
 
 def transfer_options(**overrides):
-    """Use support=True for v7, balanced=True for v6 or joint=True for v5."""
+    """Use context=True for v8, support=True for v7 or balanced=True for v6."""
     defaults = {"iterations": 2, "ridge": 4.0}
     return refined_options(**(defaults | overrides))
 
@@ -37,14 +37,8 @@ def _row_adjustment(warm, y, observed):
     return np.minimum(warm, 1.0 - 1.0e-4)
 
 
-def _log_evidence(
-    terms, diagonal, ridge, soft, feature, *, coverage=1.0, support=False
-):
-    """Combine conditional evidence with a diagonal correction to kernel scores.
-
-    The leverage is a regularized proxy, not an exact leave-one-out solve.
-    Center the feature multipliers across the transductive sample.
-    """
+def _label_evidence(terms, support):
+    """Log likelihood contributions from visible positive and negative labels."""
     y, known, prior, joint, present, count = terms
     large = len(prior) > 32
     strength = 4.0 if large else 5.0
@@ -68,6 +62,32 @@ def _log_evidence(
     evidence = (y @ positive.T) / np.maximum(1, y.sum(1, keepdims=True))
     evidence += (known - y) @ negative.T
 
+    return evidence
+
+
+def _log_evidence(
+    terms,
+    diagonal,
+    ridge,
+    soft,
+    feature,
+    *,
+    coverage=1.0,
+    support=False,
+    label_evidence=None,
+):
+    """Combine conditional evidence with a diagonal correction to kernel scores.
+
+    The leverage is a regularized proxy, not an exact leave-one-out solve.
+    Center the feature multipliers across the transductive sample.
+    """
+    y, known, prior = terms[:3]
+    large = len(prior) > 32
+    conditional_odds = support and not large
+    evidence = (
+        _label_evidence(terms, support) if label_evidence is None else label_evidence
+    )
+
     # Remove the approximate contribution of the row's own target, including
     # its imputed entries. Completely unlabeled rows have no such target.
     leverage = (diagonal / (ridge + 0.5) * known.any(1))[:, None]
@@ -90,19 +110,23 @@ def transfer_start(
     evidence=False,
     balanced=False,
     support=False,
+    context=False,
 ):
     """Estimate missing labels without changing the observed training mask.
 
     The v3 additive correction remains the default. With evidence=True,
     v4 uses covariance compensation up to 16 labels and log evidence above.
+    The v8 context option transfers bounded conditional probabilities
+    at 17–32 labels and gates the additive correction for larger sets.
     The v7 support option uses conditional odds for 17–32 labels.
     The v6 balanced option adjusts the evidence blend above 32 labels.
     """
     if not all(
         isinstance(v, (bool, np.bool_))
-        for v in (nonempty, propagate, evidence, balanced, support)
+        for v in (nonempty, propagate, evidence, balanced, support, context)
     ):
         raise ValueError("Expected Boolean transfer settings")
+    support = support or context
     balanced = balanced or support
     evidence = evidence or balanced
     if weak.shape[1] <= 16:
@@ -116,11 +140,26 @@ def transfer_start(
         y, known, prior = terms[:3]
         observed = known.astype(bool)
         large = len(prior) > 32
-        delta, denom = (
-            _association(terms, 4.0, 0.05) if large else _association(terms, 6.0, 0.25)
-        )
-        residual = (y - prior) * known
-        soft = (residual @ delta) / denom if propagate else np.zeros_like(y)
+        label_evidence = None
+        if context and not large:
+            # Reuse the same likelihood ratios for imputation and for the
+            # final update. The observed right-hand sides never change.
+            label_evidence = _label_evidence(terms, support=True)
+            if propagate:
+                post = expit(logit(prior) + label_evidence).clip(1e-4, 1 - 1e-4)
+                if nonempty:
+                    post = _row_adjustment(post, y, observed)
+                soft = np.clip(post - prior, -0.2, 0.2)
+            else:
+                soft = np.zeros_like(y)
+        else:
+            delta, denom = (
+                _association(terms, 4.0, 0.05)
+                if large
+                else _association(terms, 6.0, 0.25)
+            )
+            residual = (y - prior) * known
+            soft = (residual @ delta) / denom if propagate else np.zeros_like(y)
         f, _ = feature_residual(prep, weak, ridge, imputed=soft)
         if evidence:
             coverage = 1.0
@@ -134,6 +173,7 @@ def transfer_start(
                 f,
                 coverage=coverage,
                 support=support,
+                label_evidence=label_evidence,
             )
         if not evidence or large:
             correction = (((y - prior - f) * known) @ delta) / denom
@@ -144,13 +184,29 @@ def transfer_start(
                 lower = 0.0
                 if balanced:
                     lower = 0.5 * warm + np.maximum(rows - 0.5, 0.0) * prior
-                warm = 0.5 * (warm + np.clip(additive, lower, 1.0))
+                additive = np.clip(additive, lower, 1.0)
+                if context:
+                    # Near zero, a small absolute error in the additive term
+                    # can dominate the ordering of rare labels.
+                    blend = np.minimum(0.5, warm + additive)
+                    warm = warm + blend * (additive - warm)
+                else:
+                    warm = 0.5 * (warm + additive)
             else:
                 warm = additive
     warm = warm.clip(1.0e-4, 1 - 1.0e-4)
     if nonempty:
         return _row_adjustment(warm, y, observed)
     return warm
+
+
+def histogram_options(weak, context):
+    """Preprocessing flags shared by fitting and the matched controls."""
+    labels = weak.shape[1] if weak.ndim == 2 else 0
+    return {
+        "fourth_root": context and 16 < labels <= 32,
+        "skip_empty": context and labels > 16,
+    }
 
 
 def fit_transfer(
@@ -167,21 +223,26 @@ def fit_transfer(
     width=50,
     noise=None,
     both_kernels=False,
+    skip_empty=None,
 ):
-    """Fit v3 (default), v4 (evidence=True), v5 (joint), v6 (balanced) or v7 (support).
+    """Fit v3 (default), v4 (evidence=True), v5 (joint), v6 (balanced), v7 (support) or v8 (context).
 
-    Pass transfer_options(support=True) to request v7.
+    Pass transfer_options(context=True) for v8 or support=True for v7.
     Mark missing labels with NaN. Pass transfer_options(balanced=True)
     to enable the v6 warm start and bounded joint update. Versions v5 through
-    v7 imply evidence=True.
+    v8 imply evidence=True.
 
     Set nonempty=True only for tasks where annotations require a positive
     label. This option affects partially labeled rows with no known positive.
-    Call model.scores() to include the logit offset, which can change in v7.
+    Call model.scores() to include the logit offset, which can change in v7 and v8.
 
     With both_kernels=True, override options.kernel and return a dictionary
     keyed by "gaussian" and "linear". The models share preprocessing and
     warm scores. Each has independent factors and weights.
+
+    With context=True and more than 16 labels, wide views skip zero
+    columns when they span at least an eighth of the observed matrix.
+    Set skip_empty=False to retain the dense multiplication order.
     """
     o = transfer_options() if options is None else options
     if o.mode != "enhanced":
@@ -192,6 +253,9 @@ def fit_transfer(
     ):
         raise ValueError("Expected Boolean transfer settings")
     weak = np.asarray(weak, float)
+    flags = histogram_options(weak, o.context)
+    if skip_empty is not None:
+        flags["skip_empty"] = skip_empty
     prep, rel = prepare_views(
         xs,
         ox,
@@ -201,6 +265,7 @@ def fit_transfer(
         noise=noise,
         sharpen=sharpen,
         _compact=True,
+        **flags,
     )
     warm = transfer_start(
         prep,
@@ -211,6 +276,7 @@ def fit_transfer(
         evidence=evidence or o.joint,
         balanced=o.balanced,
         support=o.support,
+        context=o.context,
     )
 
     def fit_one(cfg):
@@ -224,8 +290,8 @@ def fit_transfer(
             canonical=True,
         )
 
+    # Optimization no longer needs the fused kernel.
+    prep.similarity = None
     if both_kernels:
-        # The joint objectives no longer need this dense matrix.
-        prep.similarity = None
         return {key: fit_one(replace(o, kernel=key)) for key in ("gaussian", "linear")}
     return fit_one(o)

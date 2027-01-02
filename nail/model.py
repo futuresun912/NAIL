@@ -30,6 +30,11 @@ class Options:
     joint: bool = False
     balanced: bool = False
     support: bool = False
+    context: bool = False
+
+    @property
+    def uses_support(self):
+        return self.support or self.context
 
     def __post_init__(self):
         if self.mode not in ("paper", "enhanced", "bias") or self.kernel not in (
@@ -39,15 +44,19 @@ class Options:
             raise ValueError("Unknown mode or kernel")
         if not all(
             isinstance(v, (bool, np.bool_))
-            for v in (self.joint, self.balanced, self.support)
+            for v in (self.joint, self.balanced, self.support, self.context)
         ):
-            raise ValueError("joint, balanced and support must be Boolean")
-        if (self.joint or self.balanced or self.support) and self.mode != "enhanced":
-            raise ValueError("joint, balanced and support require enhanced mode")
+            raise ValueError("joint, balanced, support and context must be Boolean")
+        if (
+            self.joint or self.balanced or self.uses_support
+        ) and self.mode != "enhanced":
+            raise ValueError(
+                "joint, balanced, support and context require enhanced mode"
+            )
         variants = ("full", "squared", "no_hsic", "uniform", "bce")
-        if self.joint or self.balanced or self.support:
+        if self.joint or self.balanced or self.uses_support:
             variants += ("no_bias_scaling", "no_head_scaling")
-        if self.support:
+        if self.uses_support:
             variants += (
                 "constant_bias",
                 "constant_head",
@@ -205,9 +214,15 @@ def weights(J, S, data, o):
     return a / a.sum(), beta
 
 
-def support_design(warm, prior, coverage):
+def support_design(warm, prior, coverage, *, context=False):
     """Fixed bias basis and positive mapping multipliers for sparse labels."""
     strength = min(1.0, 4.0 * (1.0 - coverage) ** 2)
+    if context:
+        # Retain a smaller common shift at high missingness. Larger
+        # contrasts let a coefficient move likely positives independently.
+        basis = 1.0 - strength * (0.25 + 16 * warm)
+        head = 3.0 / np.sqrt(np.maximum(prior, 1 / 4096))
+        return basis, 1.0 + strength * (head - 1.0)
     basis = 1.0 - (8.0 * strength) * warm
     multipliers = 1.0 + strength * (1.0 / np.sqrt(np.maximum(prior, 1 / 4096)) - 1.0)
     return basis, multipliers
@@ -305,7 +320,7 @@ def optimize(
             or np.any((warm < 0) | (warm > 1))
         ):
             raise ValueError("Warm start must contain one probability per label entry")
-    if o.support and warm is None:
+    if o.uses_support and warm is None:
         raise ValueError("Use fit_transfer or supply a warm start for support mode")
     sign = (2 * y - 1) * obs
     F, U, b = initialize(data, weak, o, warm, canonical, prior=prior)
@@ -334,16 +349,16 @@ def optimize(
         alpha = reliability / reliability.sum()
     # Use the same large-label regime as the evidence initializer. Scale
     # directions only. The loss and the Armijo derivative use raw gradients.
-    rescale = (o.joint or o.balanced or o.support) and len(prior) > 32
+    rescale = (o.joint or o.balanced or o.uses_support) and len(prior) > 32
     bias_limit = None
     basis = head_scale = None
-    if rescale and (o.balanced or o.support):
+    if rescale and (o.balanced or o.uses_support):
         # Ignore rows without supervision, including transductive holdouts.
         _, coverage = label_coverage(obs)
         if o.variant not in ("uncapped", "squared_uncapped"):
             bias_limit = 0.04 * coverage * np.sqrt(len(prior))
-        if o.support:
-            basis, head_scale = support_design(warm, prior, coverage)
+        if o.uses_support:
+            basis, head_scale = support_design(warm, prior, coverage, context=o.context)
             if o.variant == "constant_bias":
                 basis = None
             if o.variant == "constant_head":

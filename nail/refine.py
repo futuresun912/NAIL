@@ -173,12 +173,20 @@ def _centered_rbf(a):
     return K
 
 
-def prepare_blocks(xs, ox, width=50, noise=None):
+def prepare_blocks(
+    xs, ox, width=50, noise=None, *, fourth_root=False, skip_empty=False
+):
     """Compute label-independent view kernels once for a fixed feature mask.
 
     Create a new object if row order, features, observation mask, projection
-    width or noise change. No label counts or alignments are cached.
+    width, histogram embedding or noise change. No label counts or
+    alignments are cached. skip_empty omits all-zero columns from dense
+    products while keeping the original projection coordinates.
     """
+    if not all(
+        isinstance(flag, (bool, np.bool_)) for flag in (fourth_root, skip_empty)
+    ):
+        raise ValueError("Expected Boolean histogram options")
     ox = np.asarray(ox)
     if ox.ndim != 2 or not np.isin(ox, [0, 1]).all():
         raise ValueError("Expected binary sample by view mask")
@@ -202,6 +210,8 @@ def prepare_blocks(xs, ox, width=50, noise=None):
         if not np.isfinite(a).all():
             raise ValueError("Non-finite observed entries")
         if (wide or m >= 4) and a.min() >= 0:
+            if fourth_root:
+                np.sqrt(a, out=a)
             a /= np.maximum(a.sum(1, keepdims=True), 1.0e-12)
             np.sqrt(a, out=a)
             a -= a.mean(0)
@@ -210,10 +220,22 @@ def prepare_blocks(xs, ox, width=50, noise=None):
         if rng is not None:
             z = rng.normal(0.0128, np.sqrt(0.9596), a.shape)
             a = z if v == 0 else a + z
+        # In high-dimensional histograms many bins are empty in every
+        # observed row. Only drop exact zeros and only when worth a copy.
+        columns = None
+        if skip_empty and wide:
+            active = np.flatnonzero(np.any(a, axis=0))
+            if 0 < 8 * active.size <= 7 * a.shape[1]:
+                columns = active
+                a = np.take(a, columns, axis=1, mode="clip")
         K = _centered_rbf(a)
         parts.append(K)
         if wide:
-            a = project(a, min(width, a.shape[1])).astype(float)
+            dim = x.shape[1]
+            signs = _projection(dim, min(width, dim), a.dtype)
+            if columns is not None:
+                signs = signs[columns]
+            a = (a @ signs).astype(float)
         a = (a - a.mean(0)) / np.maximum(a.std(0), 1e-8)
         views.append(np.ascontiguousarray(0.5 + np.clip(a, -3, 3) / 6))
         rows.append(ix)
@@ -264,14 +286,26 @@ class ViewBlocks:
 
 
 def prepare_views(
-    xs, ox, weak, adaptive=True, width=50, noise=None, *, sharpen=False, _compact=False
+    xs,
+    ox,
+    weak,
+    adaptive=True,
+    width=50,
+    noise=None,
+    *,
+    sharpen=False,
+    _compact=False,
+    fourth_root=False,
+    skip_empty=False,
 ):
     """Return observed descriptors, a fused row kernel and view weights.
 
     The private compact flag is reserved for internal ridge fits. Other
     callers retain a dense similarity matrix supporting arbitrary indexing.
     """
-    blocks = prepare_blocks(xs, ox, width=width, noise=noise)
+    blocks = prepare_blocks(
+        xs, ox, width=width, noise=noise, fourth_root=fourth_root, skip_empty=skip_empty
+    )
     return blocks.combine(weak, adaptive=adaptive, sharpen=sharpen, _compact=_compact)
 
 
