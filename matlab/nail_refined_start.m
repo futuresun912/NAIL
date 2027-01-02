@@ -17,6 +17,9 @@ function [views,rows,warm,rel] = nail_refined_start(X,Y,Ox,Oy,opts)
 % Mode 'context' propagates the resulting observed-label evidence and
 % compresses nonnegative histograms for 17 to 32 labels. Above 32 labels
 % it adapts the blend of feature and label evidence to each entry.
+% Mode 'calibrated' uses one pseudo-observation and adjusts missing-label
+% mass at 17 to 32 labels. It also compresses histograms above 32 labels
+% and uses a fixed blend on rows with no label observations.
 % In all modes opts.nonempty defaults to false.
 % Enable it only when every sample has at least one positive label.
 if nargin<5, opts=struct(); end
@@ -43,7 +46,8 @@ end
 y = zeros(n,c); y(Oy) = observed>0;
 known = double(Oy);
 prior = (sum(y,1)+0.5)./(sum(known,1)+1);
-opts.context=isfield(opts,'mode') && strcmpi(opts.mode,'context');
+opts.calibrated=isfield(opts,'mode') && strcmpi(opts.mode,'calibrated');
+opts.context=opts.calibrated || (isfield(opts,'mode') && strcmpi(opts.mode,'context'));
 opts.evidence=opts.context || (isfield(opts,'mode') && ...
     any(strcmpi(opts.mode,{'evidence','joint','balanced','support'})));
 opts.transfer=opts.evidence || (isfield(opts,'mode') && strcmpi(opts.mode,'transfer'));
@@ -98,7 +102,7 @@ else
         estimate=@(r) (r*delta)./denom;
     end
     if o.evidence
-        logits=label_logits(y,known,prior,joint,present,count,support && medium);
+        logits=label_logits(y,known,prior,joint,present,count,support && medium,o.calibrated);
     end
 end
 seen=any(known,2);
@@ -133,8 +137,17 @@ elseif o.evidence
         visible=mean(known,2);
         coverage=mean(visible(seen));
     end
-    warm=evidence_scores(diag(K),o.ridge,f,rhs,seen,prior, ...
+    logits=evidence_logits(diag(K),o.ridge,f,rhs,seen,prior, ...
         logits,coverage,support && medium);
+    if o.calibrated && medium
+        % Compare predicted and prior positive counts on missing entries.
+        % A common logit shift preserves each row's score ordering.
+        missing=1-known;
+        predicted=max(0.2,sum(missing./(1+exp(-logits)),2));
+        expected=max(0.2,sum(missing.*prior,2));
+        logits=logits-0.5*log(predicted./expected);
+    end
+    warm=1./(1+exp(-logits));
     if c>32
         linear=min(1,max(0,prior+2*f+estimate((y-prior-f).*known)));
         if balanced
@@ -145,7 +158,9 @@ elseif o.evidence
         if o.context
             % Reduce the influence of a small additive correction when
             % both estimates assign little probability to the label.
-            warm=warm+min(0.5,warm+linear).*(linear-warm);
+            blend=min(0.5,warm+linear);
+            if o.calibrated, blend(~seen,:)=0.25; end
+            warm=warm+blend.*(linear-warm);
         else
             warm=0.5*(warm+linear);
         end
@@ -173,11 +188,17 @@ if nonempty
 end
 end
 
-function logits=label_logits(y,known,prior,joint,present,count,contrast)
+function logits=label_logits(y,known,prior,joint,present,count,contrast,calibrated)
 % Use each target's co-occurrence counts with visible positive and
 % negative labels. The diagonal contributes zero log evidence.
 c=size(y,2);
-if c<=32, shrink=5; else, shrink=4; end
+if c>32
+    shrink=4;
+elseif calibrated
+    shrink=1;
+else
+    shrink=5;
+end
 co=(joint+shrink*prior)./(present+shrink);
 co(1:c+1:end)=prior;
 if contrast
@@ -194,7 +215,7 @@ evidence=(y*pos)./max(1,sum(y,2))+(known-y)*neg;
 logits=log(prior./(1-prior))+evidence;
 end
 
-function warm=evidence_scores(d,ridge,f,rhs,seen,prior,logits,coverage,contrast)
+function logits=evidence_logits(d,ridge,f,rhs,seen,prior,logits,coverage,contrast)
 if numel(prior)<=32
     offset=0.03; center=1;
 else
@@ -209,7 +230,6 @@ feature=min(8,max(-8,f.*(6./sqrt(prior.*(1-prior)+offset))));
 baseline=feature;
 if contrast, baseline=min(2,max(-2,baseline)); end
 logits=logits+feature-center*log(mean(exp(baseline),1));
-warm=1./(1+exp(-logits));
 end
 
 function [views,rows,K,rel] = prepare_views(X,Ox,y,known,prior,o)
@@ -221,6 +241,7 @@ parts = cell(1,m);
 views = cell(1,m);
 rows = cell(1,m);
 align = zeros(1,m);
+fourthRoot=o.context && numel(prior)>16 && (numel(prior)<=32 || o.calibrated);
 for v=1:m
     x=X{v};
     if ~ismatrix(x) || size(x,1)~=n || size(x,2)==0 || ~isreal(x)
@@ -238,7 +259,7 @@ for v=1:m
         error('NAIL:View','Nonfinite observed entries in view %d.',v);
     end
     if (wide || m>=4) && min(a(:))>=0
-        if o.context && numel(prior)>16 && numel(prior)<=32
+        if fourthRoot
             a=sqrt(a);
         end
         a=sqrt(a./max(sum(a,2),1e-12));
